@@ -35,7 +35,10 @@
       "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 4 -type f -name *.md)",
       "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 1 -iname *epic*.md)",
       "Bash(python3 /home/maxinux/Development/Flightscope/_bmad/scripts/resolve_customization.py --skill /home/maxinux/Development/Flightscope/.claude/skills/bmad-sprint-planning --key workflow)",
-      "Bash(git -C /home/maxinux/Development/Flightscope status --short)"
+      "Bash(git -C /home/maxinux/Development/Flightscope status --short)",
+      "Bash(npx bmad-method *)",
+      "Bash(echo \"exit: $?\")",
+      "Bash(python3 -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(list\\(d.get\\('hooks',{}\\).keys\\(\\)\\)\\)\")"
     ]
   }
 }
