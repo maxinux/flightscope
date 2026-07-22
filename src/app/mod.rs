@@ -12,7 +12,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::domain::NormalizedAircraft;
-use crate::ports::{AircraftProvider, Location, LocationError, LocationSource};
+use crate::ports::{AircraftProvider, LocationError, LocationSource};
+
+// Re-exported so `ui/` can depend on `app/`'s public API instead of
+// reaching into `ports/` directly (AD-1: "ui/ depends only on app/'s public
+// state/API -- never directly on adapters/ or ports/").
+pub use crate::ports::Location;
+
+/// The observer's location as `app/` understands it. `ui/` reads this
+/// instead of a bare `Option<Location>` so a definitive resolution failure
+/// (every `LocationSource` in the FR4 chain failed) is distinguishable from
+/// "still resolving" -- without this, a failure and an in-progress
+/// resolution both look like "nothing yet" and the UI would show a loading
+/// state forever with no feedback.
+#[derive(Debug, Clone)]
+pub enum ObserverLocationState {
+    Pending,
+    Resolved(Location),
+    Failed,
+}
 
 /// All `LocationSource` attempts that failed, in the order they were tried
 /// -- so a caller can see all sources were tried and why each failed, not
@@ -60,9 +78,8 @@ pub fn resolve_location(
 /// Holds the latest fetched aircraft snapshot behind shared state, and owns
 /// the background tokio-driven polling loop that keeps it fresh -- the
 /// concrete form of AD-5's "the app layer hands the UI a snapshot (channel
-/// or shared state), not a future." No `ui/` consumer exists yet (Story
-/// 1.4); this story only proves the fetch loop runs, same pattern Story
-/// 1.2's `resolve_location` established for location.
+/// or shared state), not a future." Story 1.4 is the first `ui/` consumer,
+/// via `snapshot_handle()`.
 pub struct AircraftStateManager {
     snapshot: Arc<Mutex<Vec<NormalizedAircraft>>>,
 }
@@ -75,11 +92,23 @@ impl AircraftStateManager {
     }
 
     /// The latest fetched aircraft, or empty if no fetch has succeeded yet.
+    /// Recovers from a poisoned lock rather than panicking (`unwrap_or_else`
+    /// on the poison error) -- once `ui/` calls this from the render loop
+    /// (Story 1.4), a poisoned mutex must not crash the whole app; it just
+    /// means the last-known data is returned instead.
     pub fn snapshot(&self) -> Vec<NormalizedAircraft> {
         self.snapshot
             .lock()
-            .expect("snapshot mutex poisoned")
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    /// A cheap `Arc::clone` of the internal snapshot, freely shareable with
+    /// `ui/` without needing `AircraftStateManager` itself to be `Clone` or
+    /// wrapped in an outer `Arc<Mutex<...>>` (which would be redundant
+    /// double-locking).
+    pub fn snapshot_handle(&self) -> Arc<Mutex<Vec<NormalizedAircraft>>> {
+        Arc::clone(&self.snapshot)
     }
 
     /// Starts polling `provider` on its own dedicated OS thread running a
@@ -113,7 +142,9 @@ impl AircraftStateManager {
                     match provider.fetch(latitude, longitude, radius_km).await {
                         Ok(aircraft) => {
                             let count = aircraft.len();
-                            *snapshot.lock().expect("snapshot mutex poisoned") = aircraft;
+                            *snapshot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = aircraft;
                             log::info!("Fetched {count} aircraft from {}", provider.name());
                         }
                         Err(err) => {

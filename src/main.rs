@@ -1,23 +1,41 @@
 #![warn(clippy::all, rust_2018_idioms)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
+use std::sync::{Arc, Mutex};
+
 use flightscope::adapters::location::{
     geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
 };
 use flightscope::adapters::providers::adsb_exchange::AdsbExchangeSource;
-use flightscope::app::{AircraftStateManager, resolve_location};
+use flightscope::app::{AircraftStateManager, ObserverLocationState, resolve_location};
 use flightscope::config::{Config, ConfigError, default_config_path};
 use flightscope::ports::{Location, LocationSource};
 
 fn main() -> eframe::Result {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
 
-    // Runs on a background thread so a slow/hung location source (an
-    // unanswered Geoclue polkit consent prompt, a firewalled GPSD port)
-    // can't stall window creation and regress Story 1.1's NFR1 cold-start
-    // budget. Plain `std::thread::spawn`, not `tokio` -- async is reserved
-    // for Story 1.3 (architecture AD-5), and this is a one-shot startup task.
-    std::thread::spawn(resolve_and_log_location);
+    // A local file read, not I/O that can hang -- safe to do synchronously
+    // here without regressing NFR1's cold-start budget (unlike location
+    // resolution below, which genuinely can block on Geoclue/gpsd and must
+    // stay backgrounded).
+    let config = load_config_or_default();
+
+    let manager = AircraftStateManager::new();
+    let aircraft_snapshot = manager.snapshot_handle();
+    let observer_location: Arc<Mutex<ObserverLocationState>> =
+        Arc::new(Mutex::new(ObserverLocationState::Pending));
+
+    {
+        let config = config.clone();
+        let observer_location = Arc::clone(&observer_location);
+        // Runs on a background thread so a slow/hung location source (an
+        // unanswered Geoclue polkit consent prompt, a firewalled GPSD port)
+        // can't stall window creation and regress Story 1.1's NFR1 cold-start
+        // budget.
+        std::thread::spawn(move || {
+            resolve_and_start_polling(config, manager, observer_location);
+        });
+    }
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([900.0, 600.0])
@@ -35,24 +53,36 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
+    let detection_radius_km = config.detection_radius_km;
+
     eframe::run_native(
         "FlightScope",
         native_options,
-        Box::new(|cc| Ok(Box::new(flightscope::ui::FlightScopeApp::new(cc)))),
+        Box::new(move |cc| {
+            Ok(Box::new(flightscope::ui::FlightScopeApp::new(
+                cc,
+                aircraft_snapshot,
+                observer_location,
+                detection_radius_km,
+            )))
+        }),
     )
 }
 
-/// Reads config and resolves observer location via the FR4 fallback chain
-/// (manual → Geoclue → GPSD), logging the outcome. Once a location is known,
-/// starts the FR6/FR7 aircraft-fetch loop (Story 1.3) -- can't query
-/// "aircraft near here" without a "here." No UI consumes either result yet
-/// (Main List doesn't exist until Story 1.4) -- proving both chains actually
-/// run at startup is this story's job, not wiring them into rendering.
-fn resolve_and_log_location() {
-    let config = load_config_or_default();
+/// Resolves observer location via the FR4 fallback chain (manual → Geoclue
+/// → GPSD) on this background thread -- location resolution can genuinely
+/// block (an unanswered Geoclue polkit prompt, a firewalled GPSD port), so
+/// it must stay off the render thread. Publishes the outcome (`Resolved` or
+/// definitively `Failed`, never left `Pending` forever) for `ui/` to read,
+/// and starts the FR6/FR7 aircraft-fetch loop (Story 1.3) on success.
+fn resolve_and_start_polling(
+    config: Config,
+    manager: AircraftStateManager,
+    observer_location: Arc<Mutex<ObserverLocationState>>,
+) {
     let sources = build_sources(&config);
 
-    match resolve_location(&sources) {
+    let state = match resolve_location(&sources) {
         Ok(location) => {
             log::info!(
                 "Resolved observer location: lat={}, lon={}, alt_m={:?}",
@@ -60,12 +90,28 @@ fn resolve_and_log_location() {
                 location.longitude,
                 location.altitude_m
             );
-            start_aircraft_polling(&config, &location);
+
+            let provider = AdsbExchangeSource::new();
+            manager.start_polling(
+                provider,
+                location.latitude,
+                location.longitude,
+                config.detection_radius_km,
+                config.refresh_interval_s,
+            );
+
+            ObserverLocationState::Resolved(location)
         }
-        Err(err) => log::warn!(
-            "Could not resolve observer location: {err} -- not starting aircraft polling, no location to query with"
-        ),
-    }
+        Err(err) => {
+            log::warn!(
+                "Could not resolve observer location: {err} -- not starting aircraft polling, no location to query with"
+            );
+            ObserverLocationState::Failed
+        }
+    };
+    *observer_location
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = state;
 }
 
 /// Loads config from the default path. A missing/unreadable/malformed file
@@ -103,23 +149,6 @@ fn load_config_or_default() -> Config {
             Config::default()
         }
     }
-}
-
-/// Starts the ADS-B Exchange polling loop (single provider only, AC #6) on
-/// its own background thread via `AircraftStateManager::start_polling`. No
-/// handle needs to be kept alive here -- the spawned thread runs
-/// independently of this local `AircraftStateManager`'s lifetime; nothing
-/// reads its snapshot yet (Story 1.4's job).
-fn start_aircraft_polling(config: &Config, location: &Location) {
-    let manager = AircraftStateManager::new();
-    let provider = AdsbExchangeSource::new();
-    manager.start_polling(
-        provider,
-        location.latitude,
-        location.longitude,
-        config.detection_radius_km,
-        config.refresh_interval_s,
-    );
 }
 
 /// Builds the FR4 priority-ordered fallback chain: manual config entry,

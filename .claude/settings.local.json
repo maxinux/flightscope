@@ -96,7 +96,11 @@
       "Bash(grep -n \": review$\" \"/home/maxinux/Development/Flightscope/_bmad-output/implementation-artifacts/sprint-status.yaml\")",
       "Bash(grep -v \"^--$\")",
       "Bash(git -C /home/maxinux/Development/Flightscope log --oneline -5)",
-      "Bash(git -C /home/maxinux/Development/Flightscope log --oneline -10)"
+      "Bash(git -C /home/maxinux/Development/Flightscope log --oneline -10)",
+      "Bash(python3 -)",
+      "Bash(cargo tree *)",
+      "Bash(rm -f /tmp/flightscope-1.4-run.log)",
+      "Bash(ls ~/.config/flightscope 2>&1; RUST_LOG=info timeout 3 ./target/release/flightscope > /tmp/flightscope-1.4-review-run.log 2>&1 *)"
     ]
   }
 }

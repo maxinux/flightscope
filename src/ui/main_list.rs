@@ -1,0 +1,409 @@
+//! The Main List: nearby aircraft ranked by Visibility Score (FR1, FR2).
+//!
+//! `ranked_aircraft` is the testable core -- filtering, distance/bearing/
+//! score computation, and sorting are pure and unit-tested here without
+//! touching egui at all. Row rendering can't be meaningfully unit tested,
+//! same carve-out every prior story gave its own untestable seam (Geoclue's
+//! D-Bus I/O, ADS-B Exchange's live HTTP call) -- verified manually instead.
+
+use std::collections::HashSet;
+
+use eframe::egui;
+
+// Depends on `app/`'s public API, not `ports::Location` directly (AD-1).
+use crate::app::ObserverLocationState;
+use crate::domain::{self, NormalizedAircraft};
+
+use super::theme;
+
+/// Fixed per-row height used both to lay out the list and to animate each
+/// row's position when sort order changes (AC #4).
+const ROW_HEIGHT: f32 = 56.0;
+/// Short, unobtrusive ease -- EXPERIENCE.md flags exact timing as
+/// unspecified implementation detail ("direction (animate, don't snap) is a
+/// UX decision, exact timing is implementation detail").
+const RESORT_ANIMATION_SECONDS: f32 = 0.25;
+
+/// A `NormalizedAircraft` plus its computed distance/bearing/score relative
+/// to the observer -- everything a list row needs to render.
+#[derive(Debug, Clone)]
+pub struct RankedAircraft {
+    pub aircraft: NormalizedAircraft,
+    pub distance_km: f64,
+    pub bearing_deg: f64,
+    pub visibility_score: f64,
+}
+
+/// Filters `snapshot` to aircraft within `detection_radius_km` (AC #1) and
+/// sorts descending by Visibility Score (AC #2) -- not raw distance.
+///
+/// Deduplicates by `icao_hex`, keeping the first (i.e. after sorting, the
+/// highest-scored) occurrence -- a malformed provider record with a
+/// duplicate or empty hex would otherwise collide with another aircraft's
+/// row-animation `Id` (both keyed by `icao_hex`), fighting over one
+/// animated position.
+pub fn ranked_aircraft(
+    snapshot: &[NormalizedAircraft],
+    observer_latitude: f64,
+    observer_longitude: f64,
+    detection_radius_km: f64,
+) -> Vec<RankedAircraft> {
+    let mut ranked: Vec<RankedAircraft> = snapshot
+        .iter()
+        .map(|aircraft| {
+            let distance_km = domain::distance_km(
+                observer_latitude,
+                observer_longitude,
+                aircraft.latitude,
+                aircraft.longitude,
+            );
+            let bearing_deg = domain::bearing_deg(
+                observer_latitude,
+                observer_longitude,
+                aircraft.latitude,
+                aircraft.longitude,
+            );
+            let visibility_score = domain::visibility_score(
+                aircraft,
+                observer_latitude,
+                observer_longitude,
+                detection_radius_km,
+            );
+            RankedAircraft {
+                aircraft: aircraft.clone(),
+                distance_km,
+                bearing_deg,
+                visibility_score,
+            }
+        })
+        .filter(|ranked| ranked.distance_km <= detection_radius_km)
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.visibility_score
+            .partial_cmp(&a.visibility_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut seen_hexes = HashSet::with_capacity(ranked.len());
+    ranked.retain(|entry| seen_hexes.insert(entry.aircraft.icao_hex.clone()));
+
+    ranked
+}
+
+/// Renders the Main List body inside `ui`. `Pending` is the Loading state;
+/// `Failed` is a distinct "location unavailable" state (not indistinguishable
+/// from "still loading" -- see `ObserverLocationState`'s own doc comment);
+/// `Resolved` with zero `ranked_aircraft` results is the Empty state (AC #5).
+///
+/// Returns the `icao_hex` of a row clicked *this frame* (Story 1.5's
+/// click-to-open-Detail trigger), or `None` on every other frame.
+pub fn render(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    dark_mode: bool,
+    aircraft_snapshot: &[NormalizedAircraft],
+    observer_location: &ObserverLocationState,
+    detection_radius_km: f64,
+) -> Option<String> {
+    let palette = theme::Palette::for_theme(dark_mode);
+
+    let observer = match observer_location {
+        ObserverLocationState::Pending => {
+            render_loading_state(ui, &palette);
+            return None;
+        }
+        ObserverLocationState::Failed => {
+            render_location_unavailable_state(ui, &palette);
+            return None;
+        }
+        ObserverLocationState::Resolved(observer) => observer,
+    };
+
+    let ranked = ranked_aircraft(
+        aircraft_snapshot,
+        observer.latitude,
+        observer.longitude,
+        detection_radius_km,
+    );
+
+    if ranked.is_empty() {
+        render_empty_state(ui, &palette, detection_radius_km);
+        return None;
+    }
+
+    let total_height = ranked.len() as f32 * ROW_HEIGHT;
+    let (container_rect, _response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), total_height),
+        egui::Sense::hover(),
+    );
+
+    let mut clicked_hex: Option<String> = None;
+
+    for (index, entry) in ranked.iter().enumerate() {
+        // Animate each row's vertical position toward its current
+        // sort-order slot -- keyed by ICAO hex so a given aircraft keeps its
+        // own animation state as other rows' indices shift around it --
+        // rather than snapping instantly when Visibility Score changes
+        // between refresh cycles.
+        let target_y = index as f32 * ROW_HEIGHT;
+        let animated_y = ctx.animate_value_with_time(
+            egui::Id::new(("main_list_row_y", entry.aircraft.icao_hex.as_str())),
+            target_y,
+            RESORT_ANIMATION_SECONDS,
+        );
+        let row_rect = egui::Rect::from_min_size(
+            container_rect.min + egui::vec2(0.0, animated_y),
+            egui::vec2(
+                container_rect.width(),
+                ROW_HEIGHT - theme::spacing::LIST_ROW_GAP,
+            ),
+        );
+
+        // Click sensing wraps around `render_row`'s own drawing code rather
+        // than living inside it -- `row_rect` and per-row identity already
+        // live here in the loop.
+        let row_response = ui.interact(
+            row_rect,
+            egui::Id::new(("main_list_row_click", entry.aircraft.icao_hex.as_str())),
+            egui::Sense::click(),
+        );
+        if row_response.clicked() {
+            clicked_hex = Some(entry.aircraft.icao_hex.clone());
+        }
+
+        ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
+            render_row(ui, &palette, entry);
+        });
+    }
+
+    clicked_hex
+}
+
+fn render_loading_state(ui: &mut egui::Ui, palette: &theme::Palette) {
+    // Brief skeleton-row placeholders, no spinner/logo splash -- PRD's <2s
+    // cold-start target makes a heavy loading state more noticeable than
+    // the load itself (EXPERIENCE.md State Patterns).
+    for _ in 0..3 {
+        let (rect, _response) = ui.allocate_exact_size(
+            egui::vec2(
+                ui.available_width(),
+                ROW_HEIGHT - theme::spacing::LIST_ROW_GAP,
+            ),
+            egui::Sense::hover(),
+        );
+        ui.painter()
+            .rect_filled(rect, theme::rounding::SM, palette.surface_raised);
+        ui.add_space(theme::spacing::LIST_ROW_GAP);
+    }
+}
+
+fn render_location_unavailable_state(ui: &mut egui::Ui, palette: &theme::Palette) {
+    ui.add_space(theme::spacing::S4);
+    ui.label(
+        egui::RichText::new(
+            "Could not determine your location. Check your location settings, or set one manually in the config file.",
+        )
+        .font(theme::font_id_ui())
+        .color(palette.ink_secondary),
+    );
+}
+
+fn render_empty_state(ui: &mut egui::Ui, palette: &theme::Palette, detection_radius_km: f64) {
+    ui.add_space(theme::spacing::S4);
+    ui.label(
+        egui::RichText::new(format!("No aircraft within {detection_radius_km} km."))
+            .font(theme::font_id_ui())
+            .color(palette.ink_secondary),
+    );
+}
+
+fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraft) {
+    egui::Frame::new()
+        .fill(palette.surface_raised)
+        .corner_radius(theme::rounding::SM)
+        .inner_margin(egui::Margin::symmetric(
+            theme::spacing::S4 as i8,
+            theme::spacing::S3 as i8,
+        ))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new(entry.aircraft.callsign.as_deref().unwrap_or("—"))
+                            .font(theme::font_id_data())
+                            .color(palette.ink_primary),
+                    );
+
+                    // Airline/route are always "—" for now -- Story 1.3's
+                    // scope boundary, not a display bug (AC #7).
+                    let airline = entry.aircraft.airline.as_deref().unwrap_or("—");
+                    let aircraft_type = entry.aircraft.aircraft_type.as_deref().unwrap_or("—");
+                    let route = match (&entry.aircraft.origin, &entry.aircraft.destination) {
+                        (Some(origin), Some(destination)) => format!("{origin} → {destination}"),
+                        _ => "—".to_string(),
+                    };
+                    ui.label(
+                        egui::RichText::new(format!("{airline} · {aircraft_type} · {route}"))
+                            .font(theme::font_id_ui())
+                            .color(palette.ink_secondary),
+                    );
+                });
+
+                ui.add_space(theme::spacing::S4);
+
+                let altitude_text = entry
+                    .aircraft
+                    .altitude_ft
+                    .map(|ft| format!("{ft:.0} ft"))
+                    .unwrap_or_else(|| "— ft".to_string());
+                ui.label(
+                    egui::RichText::new(altitude_text)
+                        .font(theme::font_id_ui())
+                        .color(palette.ink_secondary),
+                );
+
+                ui.add_space(theme::spacing::S4);
+                ui.label(
+                    egui::RichText::new(format!("{:.1} km", entry.distance_km))
+                        .font(theme::font_id_ui())
+                        .color(palette.ink_secondary),
+                );
+
+                ui.add_space(theme::spacing::S4);
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} {:.0}°",
+                        domain::compass_abbreviation(entry.bearing_deg),
+                        entry.bearing_deg
+                    ))
+                    .font(theme::font_id_ui())
+                    .color(palette.ink_secondary),
+                );
+            });
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_aircraft(icao_hex: &str, latitude: f64, longitude: f64) -> NormalizedAircraft {
+        NormalizedAircraft {
+            icao_hex: icao_hex.to_string(),
+            callsign: None,
+            registration: None,
+            aircraft_type: None,
+            manufacturer: None,
+            operator: None,
+            origin: None,
+            destination: None,
+            airline: None,
+            latitude,
+            longitude,
+            altitude_ft: Some(10_000.0),
+            ground_speed_kt: None,
+            vertical_speed_fpm: None,
+            heading_deg: None,
+            squawk: None,
+            category: None,
+            data_timestamp: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn empty_snapshot_returns_empty() {
+        let ranked = ranked_aircraft(&[], 0.0, 0.0, 50.0);
+        assert!(ranked.is_empty());
+    }
+
+    #[test]
+    fn filters_out_aircraft_beyond_detection_radius() {
+        // ~1.1 degrees latitude is ~122km -- well past a 50km radius.
+        let snapshot = vec![
+            sample_aircraft("near", 0.05, 0.0), // ~5.5km, within radius
+            sample_aircraft("far", 1.1, 0.0),   // ~122km, outside radius
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].aircraft.icao_hex, "near");
+    }
+
+    #[test]
+    fn sorts_descending_by_visibility_score() {
+        let snapshot = vec![
+            NormalizedAircraft {
+                altitude_ft: Some(900.0), // low -> low score
+                ..sample_aircraft("low", 0.05, 0.0)
+            },
+            NormalizedAircraft {
+                altitude_ft: Some(30_000.0), // high -> high score
+                ..sample_aircraft("high", 0.05, 0.0)
+            },
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].aircraft.icao_hex, "high");
+        assert_eq!(ranked[1].aircraft.icao_hex, "low");
+    }
+
+    #[test]
+    fn each_entry_carries_its_computed_distance_and_bearing() {
+        let snapshot = vec![sample_aircraft("abc123", 1.0, 0.0)];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 200.0);
+        assert_eq!(ranked.len(), 1);
+        assert!((ranked[0].distance_km - 111.19).abs() < 0.1);
+        assert!(ranked[0].bearing_deg.abs() < 0.01, "due north");
+    }
+
+    #[test]
+    fn duplicate_icao_hex_is_deduplicated_keeping_the_highest_score() {
+        let snapshot = vec![
+            NormalizedAircraft {
+                altitude_ft: Some(900.0), // low -> low score
+                ..sample_aircraft("dupe", 0.05, 0.0)
+            },
+            NormalizedAircraft {
+                altitude_ft: Some(30_000.0), // high -> high score
+                ..sample_aircraft("dupe", 0.05, 0.0)
+            },
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(
+            ranked.len(),
+            1,
+            "duplicate icao_hex should collapse to one row"
+        );
+        assert_eq!(
+            ranked[0].aircraft.altitude_ft,
+            Some(30_000.0),
+            "the higher-scored duplicate should survive"
+        );
+    }
+
+    #[test]
+    fn render_does_not_panic_for_any_state() {
+        use crate::app::Location;
+
+        let resolved = ObserverLocationState::Resolved(Location {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_m: None,
+        });
+        let sample_snapshot = vec![sample_aircraft("abc123", 0.05, 0.0)];
+
+        let cases: [(Vec<NormalizedAircraft>, ObserverLocationState); 4] = [
+            (Vec::new(), ObserverLocationState::Pending),
+            (Vec::new(), ObserverLocationState::Failed),
+            (Vec::new(), resolved.clone()), // Empty state
+            (sample_snapshot, resolved),    // Populated state
+        ];
+
+        for (snapshot, state) in cases {
+            egui::__run_test_ui(|ui| {
+                let ctx = ui.ctx().clone();
+                render(ui, &ctx, true, &snapshot, &state, 50.0);
+            });
+        }
+    }
+}
