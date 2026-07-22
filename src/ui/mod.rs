@@ -38,7 +38,11 @@ impl eframe::App for FlightScopeApp {
                 // Story 1.1 hardcoded stand-in for the Epic 4 Settings theme control --
                 // exercises the theme::apply dark/light capability, not a polished UI.
                 if ui
-                    .button(if self.dark_mode { "Light mode" } else { "Dark mode" })
+                    .button(if self.dark_mode {
+                        "Light mode"
+                    } else {
+                        "Dark mode"
+                    })
                     .clicked()
                 {
                     self.dark_mode = !self.dark_mode;

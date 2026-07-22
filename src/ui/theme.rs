@@ -136,7 +136,7 @@ pub fn apply(ctx: &egui::Context, dark_mode: bool) {
     visuals.window_fill = palette.surface_raised;
     visuals.extreme_bg_color = palette.surface_overlay;
     visuals.override_text_color = Some(palette.ink_primary);
-    visuals.window_stroke = Stroke::new(1.0, palette.border_hairline);
+    visuals.window_stroke = Stroke::new(1.0_f32, palette.border_hairline);
 
     // No drop shadows anywhere -- flat surfaces + glow only.
     visuals.window_shadow = Shadow::NONE;
@@ -172,16 +172,46 @@ mod tests {
 
     #[test]
     fn light_colors_match_design_md() {
-        assert_eq!(colors::SURFACE_BASE_LIGHT, Color32::from_rgb(0xF7, 0xF5, 0xF0));
-        assert_eq!(colors::SURFACE_RAISED_LIGHT, Color32::from_rgb(0xFF, 0xFF, 0xFF));
-        assert_eq!(colors::SURFACE_OVERLAY_LIGHT, Color32::from_rgb(0xED, 0xEA, 0xE2));
-        assert_eq!(colors::INK_PRIMARY_LIGHT, Color32::from_rgb(0x14, 0x18, 0x1D));
-        assert_eq!(colors::INK_SECONDARY_LIGHT, Color32::from_rgb(0x5C, 0x64, 0x70));
-        assert_eq!(colors::INK_DISABLED_LIGHT, Color32::from_rgb(0xA8, 0xAE, 0xB8));
-        assert_eq!(colors::ACCENT_AMBER_LIGHT, Color32::from_rgb(0xB3, 0x6B, 0x00));
-        assert_eq!(colors::ACCENT_CYAN_LIGHT, Color32::from_rgb(0x0E, 0x8F, 0xA3));
-        assert_eq!(colors::ACCENT_RED_LIGHT, Color32::from_rgb(0xD6, 0x38, 0x38));
-        assert_eq!(colors::BORDER_HAIRLINE_LIGHT, Color32::from_rgb(0xDE, 0xDA, 0xD0));
+        assert_eq!(
+            colors::SURFACE_BASE_LIGHT,
+            Color32::from_rgb(0xF7, 0xF5, 0xF0)
+        );
+        assert_eq!(
+            colors::SURFACE_RAISED_LIGHT,
+            Color32::from_rgb(0xFF, 0xFF, 0xFF)
+        );
+        assert_eq!(
+            colors::SURFACE_OVERLAY_LIGHT,
+            Color32::from_rgb(0xED, 0xEA, 0xE2)
+        );
+        assert_eq!(
+            colors::INK_PRIMARY_LIGHT,
+            Color32::from_rgb(0x14, 0x18, 0x1D)
+        );
+        assert_eq!(
+            colors::INK_SECONDARY_LIGHT,
+            Color32::from_rgb(0x5C, 0x64, 0x70)
+        );
+        assert_eq!(
+            colors::INK_DISABLED_LIGHT,
+            Color32::from_rgb(0xA8, 0xAE, 0xB8)
+        );
+        assert_eq!(
+            colors::ACCENT_AMBER_LIGHT,
+            Color32::from_rgb(0xB3, 0x6B, 0x00)
+        );
+        assert_eq!(
+            colors::ACCENT_CYAN_LIGHT,
+            Color32::from_rgb(0x0E, 0x8F, 0xA3)
+        );
+        assert_eq!(
+            colors::ACCENT_RED_LIGHT,
+            Color32::from_rgb(0xD6, 0x38, 0x38)
+        );
+        assert_eq!(
+            colors::BORDER_HAIRLINE_LIGHT,
+            Color32::from_rgb(0xDE, 0xDA, 0xD0)
+        );
     }
 
     #[test]
@@ -204,11 +234,21 @@ mod tests {
         ];
         let black = Color32::from_rgb(0, 0, 0);
         let white = Color32::from_rgb(255, 255, 255);
-        for c in dark_set.into_iter().chain(light_set_excluding_documented_exception) {
+        for c in dark_set
+            .into_iter()
+            .chain(light_set_excluding_documented_exception)
+        {
             assert_ne!(c, black, "no surface/ink token should be pure black");
-            assert_ne!(c, white, "no surface/ink token besides the documented exception should be pure white");
+            assert_ne!(
+                c, white,
+                "no surface/ink token besides the documented exception should be pure white"
+            );
         }
-        assert_eq!(colors::SURFACE_RAISED_LIGHT, white, "the one documented exception");
+        assert_eq!(
+            colors::SURFACE_RAISED_LIGHT,
+            white,
+            "the one documented exception"
+        );
     }
 
     #[test]

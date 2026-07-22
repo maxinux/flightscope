@@ -1,8 +1,22 @@
 #![warn(clippy::all, rust_2018_idioms)]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")] // hide console window on Windows in release
 
+use flightscope::adapters::location::{
+    geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
+};
+use flightscope::app::resolve_location;
+use flightscope::config::{Config, ConfigError, default_config_path};
+use flightscope::ports::{Location, LocationSource};
+
 fn main() -> eframe::Result {
     env_logger::init(); // Log to stderr (if you run with `RUST_LOG=debug`).
+
+    // Runs on a background thread so a slow/hung location source (an
+    // unanswered Geoclue polkit consent prompt, a firewalled GPSD port)
+    // can't stall window creation and regress Story 1.1's NFR1 cold-start
+    // budget. Plain `std::thread::spawn`, not `tokio` -- async is reserved
+    // for Story 1.3 (architecture AD-5), and this is a one-shot startup task.
+    std::thread::spawn(resolve_and_log_location);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_inner_size([900.0, 600.0])
@@ -25,4 +39,81 @@ fn main() -> eframe::Result {
         native_options,
         Box::new(|cc| Ok(Box::new(flightscope::ui::FlightScopeApp::new(cc)))),
     )
+}
+
+/// Reads config and resolves observer location via the FR4 fallback chain
+/// (manual → Geoclue → GPSD), logging the outcome. Story 1.2 scope: no UI
+/// consumes this yet (Main List doesn't exist until Story 1.4) -- proving
+/// the chain actually runs at startup is this story's job, not wiring it
+/// into rendering.
+fn resolve_and_log_location() {
+    let config = load_config_or_default();
+    let sources = build_sources(&config);
+
+    match resolve_location(&sources) {
+        Ok(location) => log::info!(
+            "Resolved observer location: lat={}, lon={}, alt_m={:?}",
+            location.latitude,
+            location.longitude,
+            location.altitude_m
+        ),
+        Err(err) => log::warn!("Could not resolve observer location: {err}"),
+    }
+}
+
+/// Loads config from the default path. A missing/unreadable/malformed file
+/// falls back to full defaults -- nothing valid to recover. An invalid
+/// `detection_radius_km` is different: the rest of the file parsed fine, so
+/// only the radius is replaced with the default rather than discarding an
+/// otherwise-valid manual `[location]` over a radius typo.
+fn load_config_or_default() -> Config {
+    let config_path = default_config_path();
+    match Config::load(&config_path) {
+        Ok(config) => config,
+        Err(ConfigError::InvalidRadius { radius, partial }) => {
+            log::warn!(
+                "Invalid detection_radius_km ({radius}) in {} -- using default radius, keeping other settings",
+                config_path.display()
+            );
+            Config {
+                detection_radius_km: Config::default().detection_radius_km,
+                ..*partial
+            }
+        }
+        Err(err) => {
+            log::warn!(
+                "Failed to load config from {}: {err} -- using defaults",
+                config_path.display()
+            );
+            Config::default()
+        }
+    }
+}
+
+/// Builds the FR4 priority-ordered fallback chain: manual config entry,
+/// then Geoclue2, then gpsd.
+fn build_sources(config: &Config) -> Vec<Box<dyn LocationSource>> {
+    let manual_location = config.location.as_ref().map(|loc| Location {
+        latitude: loc.latitude,
+        longitude: loc.longitude,
+        altitude_m: config.observer_altitude_m,
+    });
+
+    vec![
+        Box::new(ManualSource::new(manual_location)),
+        Box::new(GeoclueSource::new()),
+        Box::new(GpsdSource::new()),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_sources_orders_manual_geoclue_gpsd() {
+        let sources = build_sources(&Config::default());
+        let names: Vec<&str> = sources.iter().map(|s| s.name()).collect();
+        assert_eq!(names, vec!["manual", "geoclue", "gpsd"]);
+    }
 }

@@ -70,7 +70,20 @@
       "WebFetch(domain:www.freedesktop.org)",
       "Bash(systemctl status *)",
       "Bash(busctl --user list)",
-      "Bash(busctl list *)"
+      "Bash(busctl list *)",
+      "Bash(grep -B3 -A8 \"falling back to \\\\`f32\\\\`\")",
+      "Bash(RUST_LOG=info timeout 3 ./target/release/flightscope)",
+      "Bash(echo \"exit: $? \\(124=timeout=ran fine\\)\")",
+      "Bash(python3 /home/maxinux/Development/Flightscope/_bmad/scripts/resolve_customization.py --skill /home/maxinux/Development/Flightscope/.claude/skills/bmad-code-review --key workflow)",
+      "Bash(curl -s -A \"FlightScope-dev \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/zmij)",
+      "Bash(mkdir -p *)",
+      "Bash(systemctl list-units *)",
+      "Bash(cargo fmt *)",
+      "Bash(echo \"=== exit: $? ===\")",
+      "Bash(find ~/.cargo/registry/src -maxdepth 1 -iname \"zbus_macros-*\" -o -iname \"zbus-*\" 2>/dev/null | head -20)",
+      "Bash(find / -maxdepth 6 -iname \"zbus_macros-*\")",
+      "Bash(find / -maxdepth 8 -path \"*registry/src*zbus*\" -type d)",
+      "Bash(grep -n \"impl.*ObjectPath\\\\|fn as_str\\\\|pub struct OwnedObjectPath\\\\|pub struct ObjectPath\" ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/zbus-5.18.0/../zvariant-*/src/object_path.rs 2>/dev/null | head -20 *)"
     ]
   }
 }
