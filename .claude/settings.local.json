@@ -53,7 +53,24 @@
       "Bash(rm -rf /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/eframe_template_src *)",
       "Bash(RUST_LOG=warn timeout 3 ./target/release/flightscope)",
       "Bash(echo \"exit code \\(124=timeout=still running=good\\): $?\")",
-      "Bash(pkill -f \"target/release/flightscope\")"
+      "Bash(pkill -f \"target/release/flightscope\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates?q=gpsd&per_page=20\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/gpsd_proto/reverse_dependencies\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/gpsd_proto/versions\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/unbounded-gpsd\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/unbounded-gpsd/versions\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://api.github.com/repos/bwolf/gpsd_proto\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://api.github.com/repos/eeeeeta/unbounded-gpsd\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/gpsd_client\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/gpsd_client/0.1.5/readme\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/gpsd-json\")",
+      "WebFetch(domain:gpsd.gitlab.io)",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/zbus\")",
+      "Bash(curl -s -A \"research \\(contact: maxinux@gmail.com\\)\" \"https://crates.io/api/v1/crates/zbus/versions\")",
+      "WebFetch(domain:www.freedesktop.org)",
+      "Bash(systemctl status *)",
+      "Bash(busctl --user list)",
+      "Bash(busctl list *)"
     ]
   }
 }
