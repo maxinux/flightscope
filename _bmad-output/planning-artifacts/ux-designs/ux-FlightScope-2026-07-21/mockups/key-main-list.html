@@ -1,0 +1,336 @@
+<!-- KEY SCREEN: Main List (slug: main-list) — FlightScope
+     Rendered per .claude/skills/bmad-ux/assets/key-screens.md.
+     Dark-mode tokens from DESIGN.md front-matter (colors/typography/rounded/spacing/components).
+     Content: realistic aircraft rows in the style of the PRD FR-2 worked example
+     (DEN-area spotter, UAL742 737 MAX 8 DEN->ORD) and the FR-12 Direction Assistance example
+     ("Look Northwest, 38deg, Elevation 29deg"). No lorem ipsum, no network calls, no JS. -->
+<div style="min-height:100vh;background:#05070a;display:flex;align-items:center;justify-content:center;padding:32px;box-sizing:border-box;">
+<style>
+/*
+  Governing spine sections for this mock:
+  - DESIGN.md: Colors; Typography (data/ui/heading); Layout & Spacing (list-row-gap, gutter);
+    Elevation & Depth (glow, not shadow); Components: list-row, confidence-badge, direction-callout.
+  - EXPERIENCE.md: Information Architecture ("Main List" row); Component Patterns
+    ("List row", "Confidence badge", "Direction callout", "View switcher");
+    State Patterns ("Live refresh" — rows re-sort in place, not shown animated in a static mock);
+    Key Flows UJ-1 (spotter, top row + persistent callout), UJ-2 (route visible with zero clicks).
+*/
+.fs-window * { box-sizing: border-box; }
+.fs-window {
+  width: 1280px;
+  max-width: 100%;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0B0E12;
+  font-family: Inter, system-ui, sans-serif;
+  box-shadow: 0 24px 64px rgba(0,0,0,0.55);
+  border: 1px solid #232A33;
+}
+/* OS-level window titlebar — compositor chrome, outside the FlightScope design system itself */
+.fs-titlebar {
+  height: 38px;
+  background: #11151b;
+  border-bottom: 1px solid #232A33;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  font-size: 12px;
+  color: #8B93A1;
+}
+.fs-titlebar-left { display: flex; align-items: center; gap: 8px; }
+.fs-title-glyph { color: #FFB000; font-size: 13px; }
+.fs-winctl { display: flex; gap: 10px; color: #4A515C; font-size: 13px; letter-spacing: 2px; }
+
+.fs-app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: #0B0E12;
+  border-bottom: 1px solid #232A33;
+}
+.fs-app-name {
+  font-family: Inter, system-ui, sans-serif;
+  font-weight: 600;
+  font-size: 15px;
+  color: #F5F1E8;
+  letter-spacing: 0.01em;
+}
+.fs-app-meta {
+  font-size: 12px;
+  color: #8B93A1;
+  margin-left: 12px;
+}
+.fs-header-right { display: flex; align-items: center; gap: 16px; }
+.fs-view-switcher {
+  display: flex;
+  background: #151A21;
+  border: 1px solid #232A33;
+  border-radius: 4px;
+  overflow: hidden;
+}
+.fs-view-tab {
+  padding: 6px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #8B93A1;
+  cursor: default;
+}
+.fs-view-tab.active { background: #1D242D; color: #FFB000; }
+.fs-settings-btn {
+  width: 28px; height: 28px;
+  border-radius: 4px;
+  border: 1px solid #232A33;
+  background: #151A21;
+  color: #8B93A1;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 14px;
+}
+
+/* Direction Callout — components.direction-callout */
+.fs-callout {
+  margin: 16px;
+  background: #1D242D;
+  border-radius: 4px;
+  border: 1px solid #232A33;
+  padding: 16px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.fs-callout-label {
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  color: #8B93A1;
+  text-transform: uppercase;
+  margin-bottom: 6px;
+}
+.fs-callout-main {
+  font-family: Inter, system-ui, sans-serif;
+  font-weight: 600;
+  font-size: 20px;
+  color: #F5F1E8;
+}
+.fs-callout-nums {
+  font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  font-size: 34px;
+  color: #FFB000;
+  margin-top: 2px;
+}
+.fs-callout-nums span.unit { font-size: 15px; color: #8B93A1; margin-left: 6px; font-family: Inter, system-ui, sans-serif; }
+.fs-callout-sub {
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 12px;
+  color: #8B93A1;
+  margin-top: 8px;
+}
+.fs-callout-sub b { color: #F5F1E8; font-weight: 600; }
+.fs-callout-right {
+  text-align: right;
+  font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace;
+  color: #4FD8E8;
+  font-size: 12px;
+}
+
+/* List */
+.fs-list-cols {
+  display: grid;
+  grid-template-columns: 112px 224px 170px 104px 84px 96px 1fr;
+  gap: 12px;
+  padding: 0 16px 6px 16px;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #4A515C;
+}
+.fs-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px; /* spacing.list-row-gap */
+  padding: 0 16px 16px 16px;
+}
+.fs-row {
+  display: grid;
+  grid-template-columns: 112px 224px 170px 104px 84px 96px 1fr;
+  align-items: center;
+  gap: 12px;
+  background: #151A21; /* components.list-row.background */
+  border: 1px solid #232A33;
+  border-radius: 2px;
+  padding: 12px 16px;
+}
+.fs-row.top {
+  background: #1D242D; /* selected state */
+  border: 1px solid #FFB000;
+  box-shadow: 0 0 0 1px rgba(255,176,0,0.15), 0 0 20px rgba(255,176,0,0.12);
+}
+.fs-callsign {
+  font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  font-size: 15px;
+  color: #F5F1E8;
+}
+.fs-row.top .fs-callsign { color: #FFB000; }
+.fs-flight-sub { font-size: 11px; color: #8B93A1; margin-top: 2px; font-family: Inter, system-ui, sans-serif; }
+.fs-type { font-size: 12px; color: #8B93A1; font-family: Inter, system-ui, sans-serif; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fs-route {
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 12px;
+  color: #8B93A1;
+  white-space: nowrap;
+}
+.fs-route b { color: #F5F1E8; font-weight: 400; font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; }
+.fs-num {
+  font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace;
+  font-weight: 400;
+  letter-spacing: 0.02em;
+  font-size: 13px;
+  color: #F5F1E8;
+}
+.fs-num-sub { font-size: 10px; color: #4A515C; }
+.fs-badge-cell { display: flex; justify-content: flex-end; }
+.fs-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 9999px;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  border: 1px solid transparent;
+}
+.fs-badge.high { color: #4FD8E8; border-color: rgba(79,216,232,0.4); background: rgba(79,216,232,0.08); }
+.fs-badge.medium { color: #FFB000; border-color: rgba(255,176,0,0.4); background: rgba(255,176,0,0.08); }
+.fs-badge.low { color: #FF4D4D; border-color: rgba(255,77,77,0.4); background: rgba(255,77,77,0.08); }
+.fs-dot { width: 6px; height: 6px; border-radius: 9999px; background: currentColor; }
+
+.fs-statusbar {
+  display: flex;
+  justify-content: space-between;
+  padding: 8px 16px;
+  border-top: 1px solid #232A33;
+  font-family: Inter, system-ui, sans-serif;
+  font-size: 11px;
+  color: #4A515C;
+}
+</style>
+
+<div class="fs-window">
+  <div class="fs-titlebar">
+    <div class="fs-titlebar-left">
+      <span class="fs-title-glyph">&#9992;</span>
+      <span>FlightScope — Main List</span>
+    </div>
+    <div class="fs-winctl">&#8211;&nbsp;&nbsp;&#9633;&nbsp;&nbsp;&times;</div>
+  </div>
+
+  <div class="fs-app-header">
+    <div style="display:flex;align-items:center;">
+      <span class="fs-app-name">FlightScope</span>
+      <span class="fs-app-meta">Denver, CO &middot; Radius 40 km &middot; Refresh 3s</span>
+    </div>
+    <div class="fs-header-right">
+      <div class="fs-view-switcher">
+        <div class="fs-view-tab active">List</div>
+        <div class="fs-view-tab">Compass</div>
+      </div>
+      <div class="fs-settings-btn" title="Settings">&#9881;</div>
+    </div>
+  </div>
+
+  <!-- Persistent Direction Callout for the top-ranked aircraft (PRD FR-12 worked example) -->
+  <div class="fs-callout">
+    <div>
+      <div class="fs-callout-label">Direction Assistance &middot; Top Ranked</div>
+      <div class="fs-callout-main">Look Northwest</div>
+      <div class="fs-callout-nums">38&deg;<span class="unit">BRG</span>&nbsp;&nbsp;&nbsp;29&deg;<span class="unit">ELEV</span></div>
+      <div class="fs-callout-sub"><b>UAL742</b> &middot; United 742 &middot; Boeing 737 MAX 8 &middot; DEN &rarr; ORD</div>
+    </div>
+    <div class="fs-callout-right">
+      HIGH CONFIDENCE<br/>UPDATED 4S AGO
+    </div>
+  </div>
+
+  <div class="fs-list-cols">
+    <div>Callsign</div><div>Type</div><div>Route</div><div>Alt</div><div>Dist</div><div>Brg</div><div style="text-align:right;">Confidence</div>
+  </div>
+
+  <div class="fs-list">
+    <!-- Row 1: top-ranked / selected, matches persistent callout above -->
+    <div class="fs-row top">
+      <div><div class="fs-callsign">UAL742</div><div class="fs-flight-sub">United 742</div></div>
+      <div class="fs-type">Boeing 737 MAX 8</div>
+      <div class="fs-route">DEN &rarr; <b>ORD</b></div>
+      <div><div class="fs-num">FL204</div><div class="fs-num-sub">20,400 ft</div></div>
+      <div class="fs-num">12.4 mi</div>
+      <div class="fs-num">NW 318&deg;</div>
+      <div class="fs-badge-cell"><span class="fs-badge high"><span class="fs-dot"></span>HIGH</span></div>
+    </div>
+
+    <div class="fs-row">
+      <div><div class="fs-callsign">FDX2158</div><div class="fs-flight-sub">FedEx 2158</div></div>
+      <div class="fs-type">McDonnell Douglas MD-11F</div>
+      <div class="fs-route">MEM &rarr; <b>DEN</b></div>
+      <div><div class="fs-num">FL310</div><div class="fs-num-sub">31,000 ft</div></div>
+      <div class="fs-num">21.5 mi</div>
+      <div class="fs-num">N 004&deg;</div>
+      <div class="fs-badge-cell"></div>
+    </div>
+
+    <div class="fs-row">
+      <div><div class="fs-callsign">DAL1847</div><div class="fs-flight-sub">Delta 1847</div></div>
+      <div class="fs-type">Airbus A321neo</div>
+      <div class="fs-route">SLC &rarr; <b>ATL</b></div>
+      <div><div class="fs-num">FL180</div><div class="fs-num-sub">18,000 ft</div></div>
+      <div class="fs-num">18.9 mi</div>
+      <div class="fs-num">SE 142&deg;</div>
+      <div class="fs-badge-cell"><span class="fs-badge medium"><span class="fs-dot"></span>MEDIUM</span></div>
+    </div>
+
+    <div class="fs-row">
+      <div><div class="fs-callsign">SWA3312</div><div class="fs-flight-sub">Southwest 3312</div></div>
+      <div class="fs-type">Boeing 737-800</div>
+      <div class="fs-route">PHX &rarr; <b>DEN</b></div>
+      <div><div class="fs-num">FL095</div><div class="fs-num-sub">9,500 ft</div></div>
+      <div class="fs-num">8.1 mi</div>
+      <div class="fs-num">S 187&deg;</div>
+      <div class="fs-badge-cell"></div>
+    </div>
+
+    <div class="fs-row">
+      <div><div class="fs-callsign">N421SP</div><div class="fs-flight-sub">Private / GA</div></div>
+      <div class="fs-type">Cirrus SR22</div>
+      <div class="fs-route">VFR &middot; Local</div>
+      <div><div class="fs-num">3,200</div><div class="fs-num-sub">ft</div></div>
+      <div class="fs-num">4.6 mi</div>
+      <div class="fs-num">W 261&deg;</div>
+      <div class="fs-badge-cell"><span class="fs-badge low"><span class="fs-dot"></span>LOW</span></div>
+    </div>
+
+    <div class="fs-row">
+      <div><div class="fs-callsign">RCH2937</div><div class="fs-flight-sub">U.S. Air Force</div></div>
+      <div class="fs-type">Boeing C-17A Globemaster III</div>
+      <div class="fs-route">SUU &rarr; <b>BAB</b></div>
+      <div><div class="fs-num">FL280</div><div class="fs-num-sub">28,000 ft</div></div>
+      <div class="fs-num">23.8 mi</div>
+      <div class="fs-num">NE 052&deg;</div>
+      <div class="fs-badge-cell"></div>
+    </div>
+  </div>
+
+  <div class="fs-statusbar">
+    <span>Provider: ADS-B Exchange &middot; Local Cache: warm</span>
+    <span>6 aircraft within 40 km</span>
+  </div>
+</div>
+</div>

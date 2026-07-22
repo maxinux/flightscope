@@ -1,0 +1,314 @@
+<!-- KEY SCREEN: Aircraft Detail (slug: aircraft-detail) — FlightScope
+     Rendered per .claude/skills/bmad-ux/assets/key-screens.md.
+     Shows the Detail overlay/side-panel (EXPERIENCE.md: "modal/side-panel, not a navigation
+     stack push" — list stays visible/scrollable behind it) opened on the same top-ranked
+     aircraft (UAL742) from key-main-list.html, satisfying PRD FR-3's full field list.
+     No lorem ipsum, no network calls, no JS. -->
+<div style="min-height:100vh;background:#05070a;display:flex;align-items:center;justify-content:center;padding:32px;box-sizing:border-box;">
+<style>
+/*
+  Governing spine sections for this mock:
+  - DESIGN.md: Colors; Typography (data/ui/heading); Components: direction-callout,
+    confidence-badge; Elevation & Depth (surface-overlay for panel, glow not shadow).
+  - EXPERIENCE.md: Information Architecture ("Aircraft Detail" row — "reached from: select a
+    row on any surface"); Component Patterns ("List row" — click opens Detail as overlay,
+    list stays visible behind it; "Confidence badge"; "Direction callout" — present on
+    Aircraft Detail); Key Flows UJ-3 (photographer checks type + distance + Direction Callout
+    bearing before framing the shot; Low-confidence edge case).
+*/
+.fs-window * { box-sizing: border-box; }
+.fs-window {
+  width: 1280px;
+  max-width: 100%;
+  height: 800px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0B0E12;
+  font-family: Inter, system-ui, sans-serif;
+  box-shadow: 0 24px 64px rgba(0,0,0,0.55);
+  border: 1px solid #232A33;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+.fs-titlebar {
+  height: 38px;
+  background: #11151b;
+  border-bottom: 1px solid #232A33;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 12px;
+  font-size: 12px;
+  color: #8B93A1;
+  flex-shrink: 0;
+}
+.fs-titlebar-left { display: flex; align-items: center; gap: 8px; }
+.fs-title-glyph { color: #FFB000; font-size: 13px; }
+.fs-winctl { display: flex; gap: 10px; color: #4A515C; font-size: 13px; letter-spacing: 2px; }
+
+.fs-app-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  background: #0B0E12;
+  border-bottom: 1px solid #232A33;
+  flex-shrink: 0;
+}
+.fs-app-name { font-family: Inter, system-ui, sans-serif; font-weight: 600; font-size: 15px; color: #F5F1E8; }
+.fs-app-meta { font-size: 12px; color: #8B93A1; margin-left: 12px; }
+.fs-view-switcher { display: flex; background: #151A21; border: 1px solid #232A33; border-radius: 4px; overflow: hidden; }
+.fs-view-tab { padding: 6px 14px; font-size: 12px; font-weight: 600; color: #8B93A1; }
+.fs-view-tab.active { background: #1D242D; color: #FFB000; }
+.fs-settings-btn { width: 28px; height: 28px; border-radius: 4px; border: 1px solid #232A33; background: #151A21; color: #8B93A1; display: flex; align-items: center; justify-content: center; font-size: 14px; }
+
+.fs-body { flex: 1; position: relative; overflow: hidden; }
+
+/* Dimmed list behind the panel — list stays visible/scrollable behind the overlay */
+.fs-list-backdrop {
+  position: absolute;
+  inset: 0;
+  padding: 16px;
+  filter: brightness(0.55) saturate(0.7);
+  pointer-events: none;
+}
+.fs-list { display: flex; flex-direction: column; gap: 2px; }
+.fs-row {
+  display: grid;
+  grid-template-columns: 108px 1.6fr 1fr 96px 84px 84px;
+  align-items: center;
+  gap: 4px;
+  background: #151A21;
+  border: 1px solid #232A33;
+  border-radius: 2px;
+  padding: 12px 16px;
+}
+.fs-row.top { background: #1D242D; border: 1px solid #FFB000; }
+.fs-callsign { font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 15px; color: #F5F1E8; letter-spacing: 0.02em; }
+.fs-row.top .fs-callsign { color: #FFB000; }
+.fs-flight-sub { font-size: 11px; color: #8B93A1; margin-top: 2px; }
+.fs-type { font-size: 12px; color: #8B93A1; }
+.fs-route { font-size: 12px; color: #8B93A1; }
+.fs-num { font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 13px; color: #F5F1E8; letter-spacing: 0.02em; }
+.fs-num-sub { font-size: 10px; color: #4A515C; }
+
+/* Scrim */
+.fs-scrim { position: absolute; inset: 0; background: rgba(5,7,10,0.35); }
+
+/* Detail side panel */
+.fs-panel {
+  position: absolute;
+  top: 0; right: 0; bottom: 0;
+  width: 440px;
+  background: #151A21;
+  border-left: 1px solid #232A33;
+  box-shadow: -24px 0 48px rgba(0,0,0,0.35);
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+.fs-panel-header {
+  padding: 20px 20px 16px 20px;
+  border-bottom: 1px solid #232A33;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+}
+.fs-panel-callsign {
+  font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace;
+  font-size: 26px;
+  letter-spacing: 0.02em;
+  color: #FFB000;
+}
+.fs-panel-flightname { font-size: 13px; color: #8B93A1; margin-top: 2px; }
+.fs-panel-type { font-size: 13px; color: #F5F1E8; margin-top: 6px; font-weight: 600; }
+.fs-close-btn {
+  width: 26px; height: 26px;
+  border-radius: 4px;
+  border: 1px solid #232A33;
+  background: #1D242D;
+  color: #8B93A1;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+.fs-panel-section { padding: 16px 20px; border-bottom: 1px solid #232A33; }
+.fs-section-label {
+  font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase;
+  color: #8B93A1; margin-bottom: 10px;
+}
+
+/* Direction callout, panel-width variant of components.direction-callout */
+.fs-callout {
+  background: #1D242D;
+  border-radius: 4px;
+  border: 1px solid #232A33;
+  padding: 14px 16px;
+}
+.fs-callout-main { font-weight: 600; font-size: 17px; color: #F5F1E8; }
+.fs-callout-nums {
+  font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace;
+  font-size: 28px; color: #FFB000; margin-top: 2px; letter-spacing: 0.02em;
+}
+.fs-callout-nums span.unit { font-size: 13px; color: #8B93A1; margin-left: 5px; font-family: Inter, system-ui, sans-serif; }
+
+.fs-badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 4px 10px; border-radius: 9999px;
+  font-size: 11px; font-weight: 600; letter-spacing: 0.04em;
+  border: 1px solid rgba(79,216,232,0.4); color: #4FD8E8; background: rgba(79,216,232,0.08);
+  margin-top: 10px;
+}
+.fs-dot { width: 6px; height: 6px; border-radius: 9999px; background: currentColor; }
+
+.fs-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px 16px; }
+.fs-field-label { font-size: 10px; color: #4A515C; letter-spacing: 0.05em; text-transform: uppercase; margin-bottom: 3px; }
+.fs-field-value { font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 14px; color: #F5F1E8; letter-spacing: 0.02em; }
+.fs-field-value.text { font-family: Inter, system-ui, sans-serif; font-size: 13px; }
+.fs-field-sub { font-size: 10px; color: #4A515C; margin-top: 1px; }
+
+.fs-photo-box {
+  height: 96px;
+  border: 1px dashed #232A33;
+  border-radius: 4px;
+  display: flex; align-items: center; justify-content: center;
+  color: #4A515C;
+  font-size: 12px;
+  background: #0B0E12;
+}
+</style>
+
+<div class="fs-window">
+  <div class="fs-titlebar">
+    <div class="fs-titlebar-left">
+      <span class="fs-title-glyph">&#9992;</span>
+      <span>FlightScope — Aircraft Detail</span>
+    </div>
+    <div class="fs-winctl">&#8211;&nbsp;&nbsp;&#9633;&nbsp;&nbsp;&times;</div>
+  </div>
+
+  <div class="fs-app-header">
+    <div style="display:flex;align-items:center;">
+      <span class="fs-app-name">FlightScope</span>
+      <span class="fs-app-meta">Denver, CO &middot; Radius 40 km &middot; Refresh 3s</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:16px;">
+      <div class="fs-view-switcher">
+        <div class="fs-view-tab active">List</div>
+        <div class="fs-view-tab">Compass</div>
+      </div>
+      <div class="fs-settings-btn">&#9881;</div>
+    </div>
+  </div>
+
+  <div class="fs-body">
+    <div class="fs-list-backdrop">
+      <div class="fs-list">
+        <div class="fs-row top">
+          <div><div class="fs-callsign">UAL742</div><div class="fs-flight-sub">United 742</div></div>
+          <div class="fs-type">Boeing 737 MAX 8</div>
+          <div class="fs-route">DEN &rarr; ORD</div>
+          <div><div class="fs-num">FL204</div><div class="fs-num-sub">20,400 ft</div></div>
+          <div class="fs-num">12.4 mi</div>
+          <div class="fs-num">NW 318&deg;</div>
+        </div>
+        <div class="fs-row">
+          <div><div class="fs-callsign">FDX2158</div><div class="fs-flight-sub">FedEx 2158</div></div>
+          <div class="fs-type">McDonnell Douglas MD-11F</div>
+          <div class="fs-route">MEM &rarr; DEN</div>
+          <div><div class="fs-num">FL310</div><div class="fs-num-sub">31,000 ft</div></div>
+          <div class="fs-num">21.5 mi</div>
+          <div class="fs-num">N 004&deg;</div>
+        </div>
+        <div class="fs-row">
+          <div><div class="fs-callsign">DAL1847</div><div class="fs-flight-sub">Delta 1847</div></div>
+          <div class="fs-type">Airbus A321neo</div>
+          <div class="fs-route">SLC &rarr; ATL</div>
+          <div><div class="fs-num">FL180</div><div class="fs-num-sub">18,000 ft</div></div>
+          <div class="fs-num">18.9 mi</div>
+          <div class="fs-num">SE 142&deg;</div>
+        </div>
+        <div class="fs-row">
+          <div><div class="fs-callsign">SWA3312</div><div class="fs-flight-sub">Southwest 3312</div></div>
+          <div class="fs-type">Boeing 737-800</div>
+          <div class="fs-route">PHX &rarr; DEN</div>
+          <div><div class="fs-num">FL095</div><div class="fs-num-sub">9,500 ft</div></div>
+          <div class="fs-num">8.1 mi</div>
+          <div class="fs-num">S 187&deg;</div>
+        </div>
+      </div>
+    </div>
+    <div class="fs-scrim"></div>
+
+    <div class="fs-panel">
+      <div class="fs-panel-header">
+        <div>
+          <div class="fs-panel-callsign">UAL742</div>
+          <div class="fs-panel-flightname">United 742</div>
+          <div class="fs-panel-type">Boeing 737 MAX 8 (737-8)</div>
+        </div>
+        <div class="fs-close-btn">&times;</div>
+      </div>
+
+      <div class="fs-panel-section">
+        <div class="fs-section-label">Direction Assistance</div>
+        <div class="fs-callout">
+          <div class="fs-callout-main">Look Northwest</div>
+          <div class="fs-callout-nums">38&deg;<span class="unit">BRG</span>&nbsp;&nbsp;29&deg;<span class="unit">ELEV</span></div>
+        </div>
+        <span class="fs-badge"><span class="fs-dot"></span>HIGH CONFIDENCE</span>
+      </div>
+
+      <div class="fs-panel-section">
+        <div class="fs-section-label">Identification</div>
+        <div class="fs-grid">
+          <div><div class="fs-field-label">Registration</div><div class="fs-field-value">N27523</div></div>
+          <div><div class="fs-field-label">Operator</div><div class="fs-field-value text">United Airlines</div></div>
+          <div><div class="fs-field-label">Owner</div><div class="fs-field-value text">United Airlines, Inc.</div></div>
+          <div><div class="fs-field-label">Manufacturer</div><div class="fs-field-value text">Boeing</div></div>
+        </div>
+      </div>
+
+      <div class="fs-panel-section">
+        <div class="fs-section-label">Route</div>
+        <div class="fs-grid">
+          <div><div class="fs-field-label">Origin</div><div class="fs-field-value text">Denver Intl (DEN)</div></div>
+          <div><div class="fs-field-label">Destination</div><div class="fs-field-value text">Chicago O'Hare (ORD)</div></div>
+          <div><div class="fs-field-label">ETA Overhead</div><div class="fs-field-value">2m 14s</div></div>
+          <div><div class="fs-field-label">Distance</div><div class="fs-field-value">12.4 mi</div></div>
+        </div>
+      </div>
+
+      <div class="fs-panel-section">
+        <div class="fs-section-label">Kinematics</div>
+        <div class="fs-grid">
+          <div><div class="fs-field-label">Altitude</div><div class="fs-field-value">FL204</div><div class="fs-field-sub">20,400 ft</div></div>
+          <div><div class="fs-field-label">Speed</div><div class="fs-field-value">412 kt</div><div class="fs-field-sub">ground speed</div></div>
+          <div><div class="fs-field-label">Heading</div><div class="fs-field-value">331&deg;</div></div>
+          <div><div class="fs-field-label">Vertical Speed</div><div class="fs-field-value">+1,850 fpm</div><div class="fs-field-sub">climbing</div></div>
+          <div><div class="fs-field-label">Bearing</div><div class="fs-field-value">318&deg; NW</div></div>
+          <div><div class="fs-field-label">Elevation Angle</div><div class="fs-field-value">29&deg;</div></div>
+        </div>
+      </div>
+
+      <div class="fs-panel-section">
+        <div class="fs-section-label">Data Freshness</div>
+        <div class="fs-grid">
+          <div><div class="fs-field-label">Data Age</div><div class="fs-field-value">4s</div><div class="fs-field-sub">updated 4s ago</div></div>
+          <div><div class="fs-field-label">Prediction Mode</div><div class="fs-field-value text">Estimated</div></div>
+        </div>
+      </div>
+
+      <div class="fs-panel-section" style="border-bottom:none;">
+        <div class="fs-section-label">Photo</div>
+        <!-- ASSUMPTION: FR-3 lists a photo as optional/"when available"; no network calls are
+             permitted in this mock, so the absent-photo state is shown rather than a fetched
+             image, using the list-row-adjacent hairline/dashed treatment already in the token set. -->
+        <div class="fs-photo-box">No photo available</div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>

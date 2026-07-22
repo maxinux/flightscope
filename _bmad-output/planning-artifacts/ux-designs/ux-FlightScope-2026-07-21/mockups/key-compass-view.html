@@ -1,0 +1,247 @@
+<!-- KEY SCREEN: Compass View (slug: compass-view) — FlightScope
+     Rendered per .claude/skills/bmad-ux/assets/key-screens.md.
+     Same aircraft set as key-main-list.html, replotted around a compass rose centered on the
+     observer (PRD FR-13). Selected/top-ranked aircraft (UAL742) uses the marker-selected color.
+     No lorem ipsum, no network calls, no JS. -->
+<div style="min-height:100vh;background:#05070a;display:flex;align-items:center;justify-content:center;padding:32px;box-sizing:border-box;">
+<style>
+/*
+  Governing spine sections for this mock:
+  - DESIGN.md: Colors; Typography (data/ui/heading); Components: compass-rose
+    (ring-color, aircraft-marker-color, aircraft-marker-selected-color, label-font);
+    Elevation & Depth (flat + hairline, no shadows on in-app surfaces).
+  - EXPERIENCE.md: Information Architecture ("Compass View" row — reached via view switcher);
+    Component Patterns ("View switcher" — single-click peer view of the same data);
+    Interaction Primitives ("Select" — click a marker opens Detail, FR-13);
+    Key Flows UJ-3 (photographer can "glance at Compass View instead if she wants a spatial
+    rather than numeric read").
+  - ASSUMPTION: the right-hand aircraft roster is a condensed reuse of the existing list-row
+    pattern (not a new component) so plotted callsigns stay legible at this marker density;
+    EXPERIENCE.md's Interaction Primitives flags hover-revealed metadata as an open item, so
+    labels are shown always-on here rather than hover-only, for glanceability parity with Main List.
+*/
+.fs-window * { box-sizing: border-box; }
+.fs-window {
+  width: 1280px;
+  max-width: 100%;
+  height: 800px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0B0E12;
+  font-family: Inter, system-ui, sans-serif;
+  box-shadow: 0 24px 64px rgba(0,0,0,0.55);
+  border: 1px solid #232A33;
+  display: flex;
+  flex-direction: column;
+}
+.fs-titlebar {
+  height: 38px; background: #11151b; border-bottom: 1px solid #232A33;
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 0 12px; font-size: 12px; color: #8B93A1; flex-shrink: 0;
+}
+.fs-titlebar-left { display: flex; align-items: center; gap: 8px; }
+.fs-title-glyph { color: #FFB000; font-size: 13px; }
+.fs-winctl { display: flex; gap: 10px; color: #4A515C; font-size: 13px; letter-spacing: 2px; }
+
+.fs-app-header {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 12px 16px; background: #0B0E12; border-bottom: 1px solid #232A33; flex-shrink: 0;
+}
+.fs-app-name { font-weight: 600; font-size: 15px; color: #F5F1E8; }
+.fs-app-meta { font-size: 12px; color: #8B93A1; margin-left: 12px; }
+.fs-view-switcher { display: flex; background: #151A21; border: 1px solid #232A33; border-radius: 4px; overflow: hidden; }
+.fs-view-tab { padding: 6px 14px; font-size: 12px; font-weight: 600; color: #8B93A1; }
+.fs-view-tab.active { background: #1D242D; color: #FFB000; }
+.fs-settings-btn { width: 28px; height: 28px; border-radius: 4px; border: 1px solid #232A33; background: #151A21; color: #8B93A1; display: flex; align-items: center; justify-content: center; font-size: 14px; }
+
+.fs-body { flex: 1; display: flex; overflow: hidden; }
+.fs-rose-pane { flex: 1; display: flex; align-items: center; justify-content: center; position: relative; padding: 16px; }
+.fs-rose-label-svg { font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 15px; fill: #8B93A1; letter-spacing: 0.02em; }
+.fs-rose-label-svg.cardinal { fill: #F5F1E8; font-weight: 400; font-size: 17px; }
+.fs-tick-label { font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 10px; fill: #4A515C; }
+.fs-marker-label { font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 11px; letter-spacing: 0.02em; }
+
+.fs-legend {
+  position: absolute;
+  left: 24px; bottom: 24px;
+  background: #151A21;
+  border: 1px solid #232A33;
+  border-radius: 4px;
+  padding: 10px 14px;
+  font-size: 11px;
+  color: #8B93A1;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.fs-legend-item { display: flex; align-items: center; gap: 8px; }
+.fs-legend-dot { width: 9px; height: 9px; border-radius: 9999px; }
+
+.fs-roster {
+  width: 300px;
+  border-left: 1px solid #232A33;
+  background: #0B0E12;
+  padding: 16px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+.fs-roster-title { font-size: 11px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: #8B93A1; margin-bottom: 10px; }
+.fs-roster-list { display: flex; flex-direction: column; gap: 2px; }
+.fs-roster-row {
+  display: flex; align-items: center; gap: 10px;
+  background: #151A21; border: 1px solid #232A33; border-radius: 2px;
+  padding: 8px 10px;
+}
+.fs-roster-row.selected { background: #1D242D; border-color: #4FD8E8; }
+.fs-roster-dot { width: 8px; height: 8px; border-radius: 9999px; flex-shrink: 0; }
+.fs-roster-callsign { font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 13px; color: #F5F1E8; letter-spacing: 0.02em; }
+.fs-roster-sub { font-size: 10px; color: #8B93A1; margin-top: 1px; }
+.fs-roster-brg { margin-left: auto; font-family: 'Departure Mono', ui-monospace, 'JetBrains Mono', monospace; font-size: 11px; color: #8B93A1; text-align: right; }
+</style>
+
+<div class="fs-window">
+  <div class="fs-titlebar">
+    <div class="fs-titlebar-left">
+      <span class="fs-title-glyph">&#9992;</span>
+      <span>FlightScope — Compass View</span>
+    </div>
+    <div class="fs-winctl">&#8211;&nbsp;&nbsp;&#9633;&nbsp;&nbsp;&times;</div>
+  </div>
+
+  <div class="fs-app-header">
+    <div style="display:flex;align-items:center;">
+      <span class="fs-app-name">FlightScope</span>
+      <span class="fs-app-meta">Denver, CO &middot; Radius 40 km &middot; Refresh 3s</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:16px;">
+      <div class="fs-view-switcher">
+        <div class="fs-view-tab">List</div>
+        <div class="fs-view-tab active">Compass</div>
+      </div>
+      <div class="fs-settings-btn">&#9881;</div>
+    </div>
+  </div>
+
+  <div class="fs-body">
+    <div class="fs-rose-pane">
+      <svg viewBox="0 0 600 600" width="600" height="600">
+        <!-- Range rings (components.compass-rose ring-color) -->
+        <circle cx="300" cy="300" r="100" fill="none" stroke="#232A33" stroke-width="1"/>
+        <circle cx="300" cy="300" r="179" fill="none" stroke="#232A33" stroke-width="1"/>
+        <circle cx="300" cy="300" r="260" fill="none" stroke="#232A33" stroke-width="1.5"/>
+
+        <!-- Ring distance labels -->
+        <text x="304" y="204" class="fs-tick-label">8 mi</text>
+        <text x="304" y="125" class="fs-tick-label">17 mi</text>
+        <text x="304" y="44" class="fs-tick-label">25 mi</text>
+
+        <!-- Degree ticks every 30deg -->
+        <g stroke="#232A33" stroke-width="1">
+          <line x1="300" y1="40" x2="300" y2="52"/>
+          <line x1="410" y1="70.7" x2="401.6" y2="79.1"/>
+          <line x1="490.7" y1="150.7" x2="479.1" y2="159.1"/>
+          <line x1="521" y1="240" x2="509" y2="240"/>
+          <line x1="490.7" y1="329.3" x2="479.1" y2="320.9"/>
+          <line x1="410" y1="409.3" x2="401.6" y2="400.9"/>
+          <line x1="300" y1="440" x2="300" y2="428"/>
+          <line x1="190" y1="409.3" x2="198.4" y2="400.9"/>
+          <line x1="109.3" y1="329.3" x2="120.9" y2="320.9"/>
+          <line x1="79" y1="240" x2="91" y2="240"/>
+          <line x1="109.3" y1="150.7" x2="120.9" y2="159.1"/>
+          <line x1="190" y1="70.7" x2="198.4" y2="79.1"/>
+        </g>
+
+        <!-- Cardinal / intercardinal labels -->
+        <text x="300" y="24" text-anchor="middle" class="fs-rose-label-svg cardinal">N</text>
+        <text x="582" y="305" text-anchor="end" class="fs-rose-label-svg cardinal">E</text>
+        <text x="300" y="590" text-anchor="middle" class="fs-rose-label-svg cardinal">S</text>
+        <text x="18" y="305" text-anchor="start" class="fs-rose-label-svg cardinal">W</text>
+        <text x="499" y="106" text-anchor="middle" class="fs-rose-label-svg">NE</text>
+        <text x="499" y="504" text-anchor="middle" class="fs-rose-label-svg">SE</text>
+        <text x="101" y="504" text-anchor="middle" class="fs-rose-label-svg">SW</text>
+        <text x="101" y="106" text-anchor="middle" class="fs-rose-label-svg">NW</text>
+
+        <!-- Observer -->
+        <circle cx="300" cy="300" r="3" fill="#F5F1E8"/>
+        <text x="308" y="296" class="fs-tick-label">YOU</text>
+
+        <!-- Aircraft markers: components.compass-rose aircraft-marker-color (amber) /
+             aircraft-marker-selected-color (cyan) -->
+        <!-- UAL742: NW 318deg, 12.4mi -> selected (top-ranked) -->
+        <circle cx="207" cy="197" r="7" fill="#4FD8E8"/>
+        <circle cx="207" cy="197" r="12" fill="none" stroke="#4FD8E8" stroke-width="1" opacity="0.5"/>
+        <text x="216" y="192" class="fs-marker-label" fill="#4FD8E8">UAL742</text>
+        <text x="216" y="205" class="fs-tick-label">NW 318&#176; &middot; 12.4mi</text>
+
+        <!-- FDX2158: N 004deg, 21.5mi -->
+        <circle cx="316" cy="75" r="6" fill="#FFB000"/>
+        <text x="325" y="71" class="fs-marker-label" fill="#FFB000">FDX2158</text>
+        <text x="325" y="84" class="fs-tick-label">N 004&#176; &middot; 21.5mi</text>
+
+        <!-- DAL1847: SE 142deg, 18.9mi -->
+        <circle cx="424" cy="458" r="6" fill="#FFB000"/>
+        <text x="433" y="454" class="fs-marker-label" fill="#FFB000">DAL1847</text>
+        <text x="433" y="467" class="fs-tick-label">SE 142&#176; &middot; 18.9mi</text>
+
+        <!-- SWA3312: S 187deg, 8.1mi -->
+        <circle cx="288" cy="397" r="6" fill="#FFB000"/>
+        <text x="297" y="393" class="fs-marker-label" fill="#FFB000">SWA3312</text>
+        <text x="297" y="406" class="fs-tick-label">S 187&#176; &middot; 8.1mi</text>
+
+        <!-- N421SP: W 261deg, 4.6mi -->
+        <circle cx="237" cy="310" r="6" fill="#FFB000"/>
+        <text x="200" y="330" class="fs-marker-label" fill="#FFB000">N421SP</text>
+        <text x="192" y="343" class="fs-tick-label">W 261&#176; &middot; 4.6mi</text>
+
+        <!-- RCH2937: NE 052deg, 23.8mi -->
+        <circle cx="495" cy="147" r="6" fill="#FFB000"/>
+        <text x="504" y="143" class="fs-marker-label" fill="#FFB000">RCH2937</text>
+        <text x="504" y="156" class="fs-tick-label">NE 052&#176; &middot; 23.8mi</text>
+      </svg>
+
+      <div class="fs-legend">
+        <div class="fs-legend-item"><span class="fs-legend-dot" style="background:#FFB000;"></span>Aircraft</div>
+        <div class="fs-legend-item"><span class="fs-legend-dot" style="background:#4FD8E8;"></span>Selected / top-ranked</div>
+        <div class="fs-legend-item"><span class="fs-legend-dot" style="background:#F5F1E8;"></span>Observer (you)</div>
+        <div class="fs-legend-item" style="color:#4A515C;">Rings: 8 / 17 / 25 mi (40 km radius)</div>
+      </div>
+    </div>
+
+    <div class="fs-roster">
+      <div class="fs-roster-title">Plotted Aircraft</div>
+      <div class="fs-roster-list">
+        <div class="fs-roster-row selected">
+          <span class="fs-roster-dot" style="background:#4FD8E8;"></span>
+          <div><div class="fs-roster-callsign">UAL742</div><div class="fs-roster-sub">737 MAX 8</div></div>
+          <div class="fs-roster-brg">NW 318&deg;<br/>12.4 mi</div>
+        </div>
+        <div class="fs-roster-row">
+          <span class="fs-roster-dot" style="background:#FFB000;"></span>
+          <div><div class="fs-roster-callsign">FDX2158</div><div class="fs-roster-sub">MD-11F</div></div>
+          <div class="fs-roster-brg">N 004&deg;<br/>21.5 mi</div>
+        </div>
+        <div class="fs-roster-row">
+          <span class="fs-roster-dot" style="background:#FFB000;"></span>
+          <div><div class="fs-roster-callsign">DAL1847</div><div class="fs-roster-sub">A321neo</div></div>
+          <div class="fs-roster-brg">SE 142&deg;<br/>18.9 mi</div>
+        </div>
+        <div class="fs-roster-row">
+          <span class="fs-roster-dot" style="background:#FFB000;"></span>
+          <div><div class="fs-roster-callsign">SWA3312</div><div class="fs-roster-sub">737-800</div></div>
+          <div class="fs-roster-brg">S 187&deg;<br/>8.1 mi</div>
+        </div>
+        <div class="fs-roster-row">
+          <span class="fs-roster-dot" style="background:#FFB000;"></span>
+          <div><div class="fs-roster-callsign">N421SP</div><div class="fs-roster-sub">Cirrus SR22</div></div>
+          <div class="fs-roster-brg">W 261&deg;<br/>4.6 mi</div>
+        </div>
+        <div class="fs-roster-row">
+          <span class="fs-roster-dot" style="background:#FFB000;"></span>
+          <div><div class="fs-roster-callsign">RCH2937</div><div class="fs-roster-sub">C-17A</div></div>
+          <div class="fs-roster-brg">NE 052&deg;<br/>23.8 mi</div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+</div>
