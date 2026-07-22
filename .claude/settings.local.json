@@ -12,7 +12,27 @@
       "Bash(git commit -m ' *)",
       "Bash(grep -n '; `\\\\[' /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts/prds/prd-FlightScope-2026-07-21/prd.md)",
       "WebSearch",
-      "WebFetch(domain:theflightwall.com)"
+      "WebFetch(domain:theflightwall.com)",
+      "WebFetch(domain:docs.rs)",
+      "WebFetch(domain:crates.io)",
+      "WebFetch(domain:lib.rs)",
+      "Bash(curl -s https://crates.io/api/v1/crates/zbus)",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/geoclue-zbus)",
+      "Bash(python3 -m json.tool)",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/zbus)",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/chrono)",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/tracing)",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/rusqlite)",
+      "Bash(python3 -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\('newest_version:', d['crate']['newest_version']\\); print\\('max_stable_version:', d['crate']['max_stable_version']\\)\")",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/reqwest)",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/toml)",
+      "Bash(curl -s -A \"FlightScope-verification-research \\(contact: maxinux@gmail.com\\)\" https://crates.io/api/v1/crates/tokio)",
+      "Bash(python3 -c ' *)",
+      "Bash(python3 /home/maxinux/Development/Flightscope/_bmad/scripts/resolve_customization.py --skill /home/maxinux/Development/Flightscope/.claude/skills/bmad-create-epics-and-stories --key workflow)",
+      "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 2 -iname *prd*.md)",
+      "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 2 -iname *architecture*.md)",
+      "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -iname ARCHITECTURE-SPINE.md -o -iname *architecture*.md)",
+      "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 4 -type f -name *.md)"
     ]
   }
 }
