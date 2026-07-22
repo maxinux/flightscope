@@ -1,0 +1,383 @@
+---
+stepsCompleted: [1, 2, 3]
+inputDocuments:
+  - "{project-root}/_bmad-output/planning-artifacts/prds/prd-FlightScope-2026-07-21/prd.md"
+  - "{project-root}/_bmad-output/planning-artifacts/prds/prd-FlightScope-2026-07-21/addendum.md"
+  - "{project-root}/_bmad-output/planning-artifacts/architecture/architecture-FlightScope-2026-07-21/ARCHITECTURE-SPINE.md"
+  - "{project-root}/_bmad-output/planning-artifacts/ux-designs/ux-FlightScope-2026-07-21/DESIGN.md"
+  - "{project-root}/_bmad-output/planning-artifacts/ux-designs/ux-FlightScope-2026-07-21/EXPERIENCE.md"
+---
+
+# FlightScope - Epic Breakdown
+
+## Overview
+
+This document provides the complete epic and story breakdown for FlightScope, decomposing the requirements from the PRD, UX Design, and Architecture into implementable stories.
+
+## Requirements Inventory
+
+### Functional Requirements
+
+**MVP (v0.1) scope:**
+
+FR1: User can view all aircraft currently within their configured Detection Radius, sorted by Visibility Score (not raw distance).
+FR2: System computes a Visibility Score per aircraft from distance, altitude, bearing, heading-toward-observer, a brightness estimate, and Data Age, and uses it as the sole sort key for FR1.
+FR3: User can select any aircraft to see registration, owner, manufacturer, aircraft type, operator, origin, destination, distance, bearing, altitude, speed, heading, vertical speed, ETA overhead, Data Age, and (optionally, when available) a photo.
+FR4: System determines observer location using, in priority order: (1) user-entered coordinates, (2) Geoclue, (3) GPSD, (4) manual pin on a map.
+FR5: User can set Detection Radius (e.g. 5/10/25/50/100/200 km presets or a custom value) and observer altitude.
+FR6: System fetches aircraft data through a provider abstraction such that adding, removing, or switching a data Provider requires no UI changes.
+FR7: System ships with at least one working Provider at v0.1 (ADS-B Exchange primary, OpenSky fallback).
+FR8: If the active Provider becomes unavailable (down, rate-limited, or discontinued), system continues operating against the Local Cache and/or another configured Provider rather than failing outright.
+FR9: When an Aircraft's Data Age indicates a stale fix, system projects an estimated current position from last known speed, heading, and timestamp.
+FR10: System displays Prediction Confidence (High/Medium/Low) alongside any predicted position (High <60s, Medium 60-180s, Low >180s Data Age).
+FR11: User can choose a prediction mode: Off (raw provider position only) or Estimated (linear projection).
+FR12: For any selected (or top-ranked) aircraft, system shows a plain-language look direction and Elevation Angle (e.g. "Look Northwest, 38°, Elevation 29°"), computed from observer altitude, aircraft altitude, and distance, accurate to within 5° bearing / 3° elevation.
+FR13: User can switch to a Compass View plotting nearby aircraft around a compass rose; tapping an aircraft opens its detail pane (FR3).
+FR19: System caches aircraft, airline, and airport metadata locally (SQLite) so repeat lookups don't require re-fetching from a Provider.
+FR20: When no Provider is reachable, system continues to serve previously cached aircraft, airport, and airline lookups rather than presenting an empty/broken state.
+FR22: User can configure: location/coordinates, Detection Radius, active Provider(s), refresh interval, units (imperial/metric), theme, prediction mode, and display toggles.
+
+**Deferred to v0.2+ (documented for completeness, not built in this breakdown):**
+
+FR14: User can view a camera-free, phone-like directional sky display showing aircraft positioned by bearing and elevation ("AR-style" view).
+FR15: User can view nearby aircraft on an OpenStreetMap-based map showing aircraft icons, recent trails, the user's location, and the Prediction Engine's projected path.
+FR16: User can search for a specific aircraft by flight number, registration, airline, ICAO hex, or airport.
+FR17: User can filter the aircraft list by category (military, helicopters, general aviation, cargo, private) and by minimum/maximum altitude or distance.
+FR18: System notifies the user when a nearby aircraft matches a configurable "interesting" list.
+FR21: System can source live aircraft data with no internet connection via a local `dump1090` instance fed by a user-owned RTL-SDR receiver.
+
+### NonFunctional Requirements
+
+NFR1: Cold start under 2 seconds.
+NFR2: Steady-state memory under 150 MB.
+NFR3: CPU under 5% at idle/normal refresh.
+NFR4: List refresh interval configurable in the 1-5 second range.
+NFR5: Loss of any single Provider must not take down the app (reliability).
+NFR6: Local-first by design — no forced cloud account, self-hostable, no telemetry/analytics phone-home by default (privacy).
+NFR7: Prediction computation must not visibly delay list refresh (runs within the existing refresh cycle, not as a blocking step).
+NFR8: Linux only, Wayland-first (GNOME, KDE Plasma, Hyprland, Sway, COSMIC, River, Niri), no X11-specific dependencies.
+NFR9: Native desktop app, not a web app or mobile app.
+NFR10: Distributed via Flatpak, AppImage, and native distro packages.
+
+### Additional Requirements
+
+**Starter template (impacts Epic 1 Story 1):** Architecture specifies scaffolding the project from the official [`emilk/eframe_template`](https://github.com/emilk/eframe_template) — the egui/eframe maintainers' own starter, kept in lockstep with egui releases.
+
+**Paradigm & module structure:** Hexagonal (Ports & Adapters). `domain/` (pure: NormalizedAircraft, PredictionEngine, VisibilityScore, zero I/O) · `ports/` (AircraftProvider, LocationSource, Cache traits) · `adapters/providers/` (adsb_exchange.rs, opensky.rs, later dump1090.rs) · `adapters/location/` (geoclue.rs, gpsd.rs, manual.rs) · `adapters/cache/` (sqlite.rs) · `app/` (Aircraft State Manager — sole mutable-state writer) · `ui/` (egui/eframe views) · `config.rs` (typed Config, parsed once).
+
+**Stack (verified current):** Rust 2024 edition · egui/eframe 0.35.x · tokio 1.53.x · reqwest 0.13.x · serde/serde_json 1.x · toml 1.1.x · rusqlite 0.40.x (chosen over sqlx — sync fits a single-user desktop app) · zbus 5.x with a hand-written `#[proxy]` trait talking to Geoclue2 directly (not the abandoned `geoclue-zbus` wrapper crate) · chrono (timestamps) · tracing (local-file logging only, no phone-home).
+
+**Architecture invariants (AD-1 through AD-7) governing implementation:**
+- AD-1: `domain/` depends on nothing; `adapters/*` depend on `domain/`+`ports/`, never each other (except a designated shared unit-conversion helper); `ui/` depends only on `app/`.
+- AD-2: `app/` is the sole writer of aircraft state, owns all location/provider fallback decisions, and publishes one `DataSourceStatus{Live|Stale|Offline}` value all UI surfaces read from. Ephemeral UI-local state (search text, filter selection) is exempt.
+- AD-3: Every data source (commercial API or local SDR) implements `AircraftProvider`; no provider-identity branching outside its own adapter.
+- AD-4: `VisibilityScore`/`PredictionEngine` are pure functions; `PredictionEngine::predict` returns a `Prediction` companion type (position, bearing, elevation, ETA, confidence), joined to `NormalizedAircraft` by ICAO Hex in `app/`.
+- AD-5: `tokio` owns provider I/O and refresh; `egui`'s render loop never awaits network calls directly.
+- AD-6: SQLite reached only via the `Cache` port, latest-snapshot-shaped only (no time-series/track log), with its own `CacheError` distinct from `ProviderError`.
+- AD-7: TOML config parsed once into a typed `Config`; Settings changes flow through `app/` as sole writer, which pushes a reload signal to subscribed adapters (not a one-time copy).
+
+**Deployment:** No backend/server, no staging/prod split — single native binary per packaging target (Flatpak, AppImage, native distro packages). No CI/CD architecturally required for this hobby project. No telemetry or crash-reporting service; logs stay local via `tracing`'s file sink.
+
+**Deferred (explicitly out of scope for this build's architecture):** exact Visibility Score weight formula (tunable constants, not user-configurable), Advanced/Future prediction modes, `dump1090` provider implementation, Map/Search/Filters/Notifications module mapping, test framework/coverage strategy (standard `cargo test`, no CI gate), cache schema migration strategy.
+
+### UX Design Requirements
+
+**Design tokens (DESIGN.md):**
+
+UX-DR1: Implement the color token system — dark-mode default (`surface-base` #0B0E12 through `accent-red` #FF4D4D) with a full light-mode pair set (`-light` suffixed), per DESIGN.md's Colors section. No pure white/black anywhere.
+UX-DR2: Implement the typography system — `data`/`data-lg` monospace face (Departure Mono with fallback chain) for all flight data, `ui`/`heading` humanist sans (Inter) for labels/chrome, per DESIGN.md's Typography section with specified font sizes (14px/22px/13px/16px).
+UX-DR3: Implement spacing/rounding scale — tight list-row-gap (2px), low corner rounding (2-4px, `full` reserved for badges/pills only), no drop shadows anywhere (glow-based depth instead, per DESIGN.md Elevation & Depth).
+
+**Components (DESIGN.md Components + EXPERIENCE.md Component Patterns — each needs both visual spec and behavior):**
+
+UX-DR4: List row component — click selects and opens Aircraft Detail as an overlay/side-panel (list stays visible behind it, not a navigation push); re-sorts live and animates position changes (no instant snap) as Visibility Score changes.
+UX-DR5: Confidence badge component — color-coded pill (cyan/amber/red) with `foreground-color` text always paired with the color, never color-alone; appears on any row/detail showing a predicted position.
+UX-DR6: Direction callout component — the "Look Northwest, 38°, Elevation 29°" readout in the large data typeface; present on Aircraft Detail and as a persistent top-ranked-aircraft callout on Main List.
+UX-DR7: Compass rose component — hairline ring, amber aircraft markers, cyan for the top-ranked/selected marker (kept in sync with Main List's notion of "the one"); click opens Detail, hover shows callsign+distance inline.
+UX-DR8: View switcher component — persistent, always-visible control (not a hamburger menu) between Main List and Compass View (with slots reserved for the deferred AR/Map views).
+UX-DR9: Settings control component — label + control (toggle/select/numeric input) rows, inline-editable, saved immediately on change (no separate Save step); inline error text in `accent-red` under the offending row on validation failure.
+
+**Information Architecture (EXPERIENCE.md):**
+
+UX-DR10: Four MVP surfaces — Main List (default view), Aircraft Detail (overlay from any surface), Compass View, Settings (persistent header entry point, not journey-gated). Deferred surfaces (AR-style Sky View, Map View, Search & Filters, Notification Toast) get IA placeholders but no implementation this round.
+
+**State Patterns (EXPERIENCE.md — each needs a concrete implementation per surface):**
+
+UX-DR11: Loading (cold start) — skeleton-row placeholders, no spinner/logo splash, on Main List and Compass View.
+UX-DR12: Stale/offline-degraded — visible persistent banner + dimmed data (driven by `app/`'s single `DataSourceStatus` value per Architecture AD-2) across Main List, Compass View, and Aircraft Detail simultaneously — never inferred locally per-surface.
+UX-DR13: Low-confidence prediction — badge/number stay visible but color-coded confidence drops as Data Age crosses the 60s/180s thresholds.
+UX-DR14: Empty state (no aircraft in radius) — factual one-line message + current Detection Radius, on Main List; Compass View inherits the same message rendered as an empty rose.
+UX-DR15: Selected aircraft drops from feed (Aircraft Detail open) — pane stays open with last-known data, dimmed per the stale treatment, confidence falls to Low; does not auto-close.
+
+**Voice and Tone:**
+
+UX-DR16: Departures-board register throughout — terse, factual status words (EN ROUTE / LANDING / DEPARTED), no cutesy empty-state copy, units never vague ("about 12 miles").
+
+**Accessibility Floor:**
+
+UX-DR17: Every color-coded state pairs with text/icon, never color alone. Keyboard navigability (arrow keys move list selection) is a floor, not a stretch. Text respects OS-level font-size scaling except fixed-width numeric data displays.
+
+**Key Flows / visual reference:**
+
+UX-DR18: Three HTML key-screen mocks exist (Main List, Aircraft Detail, Compass View at `mockups/` in the UX run folder) as the visual reference for those three surfaces — implementation should match them; the spine text wins on any conflict.
+
+### FR Coverage Map
+
+FR1: Epic 1 - Nearby aircraft list, sorted by Visibility Score
+FR2: Epic 1 - Visibility Score computation
+FR3: Epic 1 - Aircraft detail pane
+FR4: Epic 1 - Location sourcing with fallback chain
+FR5: Epic 1 - Configurable detection radius
+FR6: Epic 1 - Pluggable provider architecture
+FR7: Epic 1 - MVP data provider (ADS-B Exchange)
+FR8: Epic 3 - Provider failure resilience
+FR9: Epic 3 - Delayed-feed position prediction
+FR10: Epic 3 - Prediction confidence display
+FR11: Epic 3 - Prediction mode setting
+FR12: Epic 2 - Bearing + elevation guidance
+FR13: Epic 2 - Compass view
+FR14: Deferred (v0.2+) - AR-style directional sky view - not covered in this breakdown
+FR15: Deferred (v0.2+) - Interactive map - not covered in this breakdown
+FR16: Deferred (v0.2+) - Search - not covered in this breakdown
+FR17: Deferred (v0.2+) - List filters - not covered in this breakdown
+FR18: Deferred (v0.2+) - Interesting-aircraft alerts - not covered in this breakdown
+FR19: Epic 3 - Metadata caching
+FR20: Epic 3 - Offline degradation
+FR21: Deferred (v0.2+) - Local SDR provider - not covered in this breakdown
+FR22: Epic 4 - Settings UI
+
+## Epic List
+
+### Epic 1: See What's Overhead
+Users can launch FlightScope and get a ranked list of nearby aircraft with full identification detail — the core "I see a plane, what is it?" loop, end to end. Location sourcing, the provider abstraction, and the first working provider all have to exist together before anything is visible, so they're one epic rather than three that would deliver nothing independently. Story 1 scaffolds the project from the `emilk/eframe_template` starter per the architecture spine.
+**FRs covered:** FR1, FR2, FR3, FR4, FR5, FR6, FR7
+
+### Epic 2: Find It With Your Eyes
+Users get bearing/elevation direction assistance and a compass view — the feature that turns "I know what it is" into "I can actually locate it in the sky."
+**FRs covered:** FR12, FR13
+
+### Epic 3: Trust the Data
+Users keep getting a usable, honest picture even when the feed is delayed or a provider goes down — trajectory prediction with confidence display, provider failover, and offline-capable local caching, grouped together since they all hinge on the same `app/`-owned data-source-health state (architecture AD-2/AD-6).
+**FRs covered:** FR8, FR9, FR10, FR11, FR19, FR20
+
+### Epic 4: Make It Yours
+Users can configure location, radius, provider, refresh rate, units, theme, and prediction mode from one settings surface, with changes taking effect immediately.
+**FRs covered:** FR22
+
+## Epic 1: See What's Overhead
+
+Users can launch FlightScope and get a ranked list of nearby aircraft with full identification detail — the core "I see a plane, what is it?" loop, end to end.
+
+### Story 1.1: Project Scaffold & App Shell
+
+As a developer,
+I want a running FlightScope window scaffolded from the standard egui starter with the architecture's module skeleton in place,
+So that every subsequent story has a working app shell and consistent structure to build into.
+
+**Acceptance Criteria:**
+
+**Given** a fresh checkout of the repository
+**When** the project is built with `cargo run` on a current stable Rust 2024-edition toolchain
+**Then** a native window opens showing the FlightScope shell (empty Main List surface) within the NFR1 cold-start budget (<2s)
+**And** the project is scaffolded from `emilk/eframe_template` per the architecture spine
+**And** the module tree matches the architecture's Structural Seed (`domain/`, `ports/`, `adapters/{providers,location,cache}/`, `app/`, `ui/`, `config.rs`), even where modules are still stubs
+**And** the DESIGN.md color/typography/spacing token system (UX-DR1–3) is wired into the base theme, with dark (default) and light variants selectable and no drop shadows anywhere
+
+### Story 1.2: Location Sourcing & Detection Radius
+
+As a user,
+I want FlightScope to determine my location automatically (or fall back sensibly) and respect a configured detection radius,
+So that the app knows where to look without requiring GPS hardware.
+
+**Acceptance Criteria:**
+
+**Given** no location override is set
+**When** the app starts
+**Then** it sources location in priority order — user-entered coordinates → Geoclue → GPSD → manual map pin (FR4) — via `adapters/location/*` behind the `LocationSource` port, with `app/` owning the fallback decision (AD-2)
+**And** if a higher-priority source is unavailable, it falls back to the next without a restart
+
+**Given** location and a Detection Radius / observer altitude are set in the TOML config (FR5) — the editable Settings UI for this arrives in Epic 4
+**When** the app reads config at startup
+**Then** the configured radius bounds subsequent aircraft queries (verified in Story 1.4)
+
+### Story 1.3: Fetch Live Aircraft Data From a Provider
+
+As a user,
+I want FlightScope to fetch real aircraft data from a data provider,
+So that the app has live data to show me.
+
+**Acceptance Criteria:**
+
+**Given** the app is running with a configured location and radius
+**When** FlightScope requests aircraft data
+**Then** it fetches from ADS-B Exchange via the `AircraftProvider` port (FR6, FR7), normalizing responses into `NormalizedAircraft`
+**And** no provider-identity branching exists anywhere outside `adapters/providers/adsb_exchange.rs` (AD-3)
+**And** the fetch runs on `tokio` and never blocks `egui`'s render loop (AD-5)
+**And** refresh interval defaults within the 1–5s range (NFR4)
+
+### Story 1.4: Nearby Aircraft List Ranked by Visibility Score
+
+As a user,
+I want to see aircraft within my detection radius ranked by how likely I am to actually spot them,
+So that the most findable aircraft is always at the top.
+
+**Acceptance Criteria:**
+
+**Given** aircraft data is being fetched (1.3) for a configured location/radius (1.2)
+**When** the Main List renders
+**Then** every aircraft within the Detection Radius appears as a list row (UX-DR4) showing callsign/airline, type, route, altitude, distance, and bearing indicator (FR1)
+**And** rows are sorted by Visibility Score — distance, altitude, bearing, heading-toward-observer, brightness estimate, Data Age (FR2) — not raw distance
+**And** a farther, higher, unobstructed-heading aircraft ranks above a closer, low, receding one
+**And** the list re-sorts live with animated (not instant-snap) position changes as scores shift between refresh cycles
+**And** with zero aircraft in radius, the list shows the factual empty-state message plus current Detection Radius (UX-DR14)
+**And** Main List is the default view on launch (UX-DR10)
+
+### Story 1.5: Aircraft Detail Pane
+
+As a user,
+I want to select any aircraft and see its full identification info,
+So that I have everything I need to positively identify it.
+
+**Acceptance Criteria:**
+
+**Given** the Main List is showing aircraft (1.4)
+**When** the user selects a row
+**Then** an Aircraft Detail overlay/side-panel opens (list stays visible behind it) showing registration, owner, manufacturer, type, operator, origin, destination, distance, bearing, altitude, speed, heading, vertical speed, ETA overhead, Data Age, and photo when available (FR3)
+**And** closing the panel returns to the list without losing scroll position
+
+## Epic 2: Find It With Your Eyes
+
+Users get bearing/elevation direction assistance and a compass view — the feature that turns "I know what it is" into "I can actually locate it in the sky."
+
+### Story 2.1: Bearing + Elevation Direction Assistance
+
+As a user,
+I want to see exactly where to look (bearing and elevation) for the top-ranked or selected aircraft,
+So that I can find it in the sky.
+
+**Acceptance Criteria:**
+
+**Given** an aircraft is selected (or none selected, defaulting to top-ranked) with valid, non-stale position data
+**When** Direction Assistance renders
+**Then** it shows a plain-language look direction and elevation angle (e.g. "Look Northwest, 38°, Elevation 29°") computed from observer altitude, aircraft altitude, and distance (FR12)
+**And** the computed bearing is accurate to within 5° and elevation to within 3° of the true geometric value
+**And** it renders in the large data typeface (`data-lg`) per DESIGN.md, both as a persistent top-ranked callout on Main List and inside Aircraft Detail (UX-DR6)
+
+### Story 2.2: Compass View
+
+As a user,
+I want a compass view plotting nearby aircraft around a compass rose,
+So that I get a spatial rather than numeric read on where things are.
+
+**Acceptance Criteria:**
+
+**Given** aircraft data is available (Epic 1)
+**When** the user switches to Compass View via the view switcher (UX-DR8)
+**Then** nearby aircraft render as markers on a compass rose (hairline ring, amber markers) positioned by bearing/distance (FR13)
+**And** the top-ranked/selected aircraft's marker renders in cyan, staying in sync with Main List's notion of "the one" (UX-DR7)
+**And** clicking a marker opens Aircraft Detail; hovering shows callsign + distance inline
+**And** with zero aircraft in radius, Compass View shows an empty rose with the same message as Main List's empty state (UX-DR14)
+
+## Epic 3: Trust the Data
+
+Users keep getting a usable, honest picture even when the feed is delayed or a provider goes down — trajectory prediction with confidence display, provider failover, and offline-capable local caching, grouped together since they all hinge on the same `app/`-owned data-source-health state (architecture AD-2/AD-6). Stories are ordered so cache (3.3) lands before the stories that depend on it (3.4, 3.5).
+
+### Story 3.1: Trajectory Prediction for Delayed Feeds
+
+As a user,
+I want FlightScope to estimate an aircraft's current position when its feed is delayed,
+So that the displayed position/bearing stays accurate between stale updates.
+
+**Acceptance Criteria:**
+
+**Given** an aircraft's Data Age indicates a stale fix and prediction mode is Estimated
+**When** the system computes the aircraft's displayed position
+**Then** `PredictionEngine::predict` projects an estimated current position from last known speed, heading, and timestamp (FR9), returning a `Prediction` companion type joined to the `NormalizedAircraft` by ICAO Hex in `app/` (AD-4)
+**And** Direction Assistance (Epic 2) reflects the predicted position, not the last raw fix, once prediction is enabled
+**And** prediction computation never visibly delays list refresh (NFR7)
+
+### Story 3.2: Prediction Confidence & Mode
+
+As a user,
+I want to see how much to trust a predicted position, and be able to turn prediction off,
+So that I know when the data might be off and can control the tradeoff.
+
+**Acceptance Criteria:**
+
+**Given** a predicted (non-raw) position is being displayed
+**When** the Confidence badge renders (UX-DR5)
+**Then** it shows High (Data Age <60s) / Medium (60–180s) / Low (>180s) (FR10), color-coded with the color always paired with a text label
+**And** confidence visibly drops as staleness crosses each threshold, without ever hiding the underlying number (UX-DR13)
+
+**Given** prediction mode is set in config — Off or Estimated (FR11); the editable Settings toggle arrives in Epic 4
+**When** mode is Off
+**Then** only raw provider positions are shown, with no predicted/confidence badge state
+
+### Story 3.3: Local Metadata Cache
+
+As a user,
+I want aircraft/airline/airport metadata cached locally,
+So that repeat lookups don't require re-fetching from a provider.
+
+**Acceptance Criteria:**
+
+**Given** aircraft/airline/airport metadata has been fetched at least once
+**When** the same entity is looked up again
+**Then** it's served from the local SQLite cache via the `Cache` port (FR19), latest-snapshot-shaped (one row per entity, upsert semantics) per AD-6, without re-fetching from a Provider
+**And** cache failures surface as their own `CacheError`, distinct from `ProviderError` (AD-6)
+
+### Story 3.4: Provider Failure Resilience
+
+As a user,
+I want FlightScope to keep working when my data provider goes down,
+So that a single vendor outage doesn't break the app.
+
+**Acceptance Criteria:**
+
+**Given** the active Provider becomes unavailable (down, rate-limited, or discontinued)
+**When** `app/` detects the failure via the shared `ProviderError` shape
+**Then** it fails over to the Local Cache (3.3) and/or another configured Provider rather than failing outright (FR8), per `app/`'s sole ownership of fallback decisions (AD-2)
+**And** `app/` publishes `DataSourceStatus = Stale` or `Offline`, which Main List, Compass View, and Aircraft Detail all read from the same single value (AD-2) to show a persistent stale/offline banner + dimmed data (UX-DR12) — never inferred locally per-surface
+**And** this never reads as the app crashing or blanking (NFR5)
+
+### Story 3.5: Offline Degradation
+
+As a user,
+I want FlightScope to keep showing my previously-seen data when I have no network,
+So that the app degrades gracefully instead of going blank.
+
+**Acceptance Criteria:**
+
+**Given** no Provider is reachable
+**When** the user views Main List, Compass View, or Aircraft Detail
+**Then** previously cached aircraft, airport, and airline lookups continue to display (FR20), marked stale via the `DataSourceStatus = Offline` banner (UX-DR12) rather than presented as live
+
+**Given** a selected aircraft in Aircraft Detail subsequently drops out of the live feed
+**When** Detail remains open
+**Then** it keeps showing last-known data with the stale dimming treatment and confidence falls to Low, rather than auto-closing (UX-DR15)
+
+## Epic 4: Make It Yours
+
+Users can configure location, radius, provider, refresh rate, units, theme, and prediction mode from one settings surface, with changes taking effect immediately.
+
+### Story 4.1: Settings Surface & Live Configuration
+
+As a user,
+I want to configure location, radius, provider, refresh interval, units, theme, and prediction mode from one settings surface,
+So that I can tune FlightScope to my situation without editing a config file by hand.
+
+**Acceptance Criteria:**
+
+**Given** the app is running
+**When** the user opens Settings via the persistent header entry point (UX-DR10, not journey-gated)
+**Then** they can view and edit: location/coordinates, Detection Radius, active Provider(s), refresh interval, units (imperial/metric), theme (dark/light), and prediction mode (Off/Estimated) (FR22)
+**And** each row uses the settings-control component — label + control, inline-editable (UX-DR9)
+
+**Given** the user changes any setting
+**When** the change is confirmed
+**Then** it takes effect immediately without restarting the app — the change flows through `app/` as sole writer, which updates the in-memory `Config` and pushes a reload signal to subscribed adapters (AD-7), not a one-time copy
+**And** `app/` owns whether/when the change is persisted back to the TOML file
+
+**Given** the user enters an invalid value (e.g. malformed coordinates)
+**When** the change is saved
+**Then** inline error text appears under the offending settings-control row in `accent-red`; the rest of the form stays editable (UX-DR9)

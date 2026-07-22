@@ -32,7 +32,10 @@
       "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 2 -iname *prd*.md)",
       "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 2 -iname *architecture*.md)",
       "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -iname ARCHITECTURE-SPINE.md -o -iname *architecture*.md)",
-      "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 4 -type f -name *.md)"
+      "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 4 -type f -name *.md)",
+      "Bash(find /home/maxinux/Development/Flightscope/_bmad-output/planning-artifacts -maxdepth 1 -iname *epic*.md)",
+      "Bash(python3 /home/maxinux/Development/Flightscope/_bmad/scripts/resolve_customization.py --skill /home/maxinux/Development/Flightscope/.claude/skills/bmad-sprint-planning --key workflow)",
+      "Bash(git -C /home/maxinux/Development/Flightscope status --short)"
     ]
   }
 }
