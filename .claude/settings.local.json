@@ -1,0 +1,13 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(uv tool *)",
+      "Bash(bmad-loop --version)",
+      "Bash(git init *)",
+      "Bash(python3 ./scripts/merge-config.py --config-path /home/maxinux/Development/Flightscope/_bmad/config.yaml --user-config-path /home/maxinux/Development/Flightscope/_bmad/config.user.yaml --module-yaml ./assets/module.yaml --answers /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/bmad-loop-setup-answers.json --legacy-dir /home/maxinux/Development/Flightscope/_bmad --verbose)",
+      "Bash(bmad-loop init *)",
+      "Bash(bmad-loop validate *)",
+      "Bash(git add *)"
+    ]
+  }
+}
