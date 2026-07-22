@@ -94,7 +94,7 @@ show_trails=true
 
 ## Prediction Engine — mechanism (technical how)
 
-Delayed ADS-B is common; every aircraft carries current position, velocity, heading, timestamp. When delayed:
+Delayed ADS-B is common; every aircraft carries current position, velocity, heading, and timestamp. When delayed:
 
 ```
 Delay = now - timestamp
@@ -110,6 +110,8 @@ Elevation angle derived from aircraft altitude, distance, and observer altitude 
 ## Visible Aircraft Score — inputs (proposed ranking algorithm)
 
 Score (not raw distance) drives sort order, weighted by: distance, altitude, bearing, heading-toward-user, brightness estimate, data freshness. Example given: a plane at 20,000 ft / 12 mi scores higher than one at 900 ft hidden behind terrain.
+
+`[NOTE FOR ARCHITECTURE: no concrete weight values are specified here or in the PRD — this is intentionally left for architecture/implementation to originate a first-pass weighting (e.g. via a simple weighted sum, tuned empirically), not an oversight. See PRD §4.1 FR-2.]`
 
 ## Screen Concepts (visual references from discovery — not final UX)
 

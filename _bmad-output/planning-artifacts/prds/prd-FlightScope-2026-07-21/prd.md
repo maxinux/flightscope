@@ -1,6 +1,6 @@
 ---
 title: FlightScope
-status: draft
+status: final
 created: 2026-07-21
 updated: 2026-07-21
 ---
@@ -10,7 +10,7 @@ updated: 2026-07-21
 
 ## 0. Document Purpose
 
-This PRD defines FlightScope, a native Linux/Wayland desktop application for identifying aircraft visible overhead. It's written for the builder (Billy, working solo on a for-fun open-source project) and for downstream workflows — UX, architecture, and epic/story breakdown — that will build on it. Terms are Glossary-anchored (§3), features are grouped with globally-numbered Functional Requirements nested under them (§4), and every place this document guessed rather than confirmed is tagged inline `[ASSUMPTION]` and indexed in §9. Deep technical material the user already proposed — tech stack, architecture diagram, provider trait design, config schema, prediction math — lives in `addendum.md` alongside this PRD rather than duplicated here; architecture work should start there.
+This PRD defines FlightScope, a native Linux/Wayland desktop application for identifying aircraft visible overhead. It's written for the builder (Billy, working solo on a for-fun open-source project) and for downstream workflows — UX, architecture, and epic/story breakdown — that will build on it. Terms are Glossary-anchored (§3), features are grouped with globally-numbered Functional Requirements nested under them (§4), and every place this document guessed rather than confirmed is tagged inline `[ASSUMPTION]` and indexed in §11. Deep technical material the user already proposed — tech stack, architecture diagram, provider trait design, config schema, prediction math — lives in `addendum.md` alongside this PRD rather than duplicated here; architecture work should start there.
 
 ## 1. Vision
 
@@ -123,10 +123,10 @@ When an Aircraft's Data Age indicates a stale fix, system projects an estimated 
 System displays Prediction Confidence (High/Medium/Low) alongside any predicted position.
 
 **Consequences (testable):**
-- High: Data Age under 60 seconds. Medium: Data Age 60–180 seconds. Low: Data Age over 180 seconds. `[ASSUMPTION: the 180-second Medium/Low boundary is newly proposed, not stated by the user — pending confirmation, see OQ-1.]`
+- High: Data Age under 60 seconds. Medium: Data Age 60–180 seconds. Low: Data Age over 180 seconds. `[ASSUMPTION: confirmed.]`
 
 #### FR-11: Prediction mode setting
-User can choose a prediction mode: **Off** (raw provider position only) or **Estimated** (linear projection). `[ASSUMPTION: "Advanced" turn-aware prediction and "Future" wind-correction modes, both mentioned in discovery, are deferred past MVP — see §6.2 — since the MVP scope explicitly describes only heading/groundspeed-based prediction.]`
+User can choose a prediction mode: **Off** (raw provider position only) or **Estimated** (linear projection). `[ASSUMPTION: "Advanced" turn-aware prediction and "Future" wind-correction modes, both mentioned in discovery, are deferred past MVP — see §8.2 — since the MVP scope explicitly describes only heading/groundspeed-based prediction.]`
 
 **Feature-specific NFRs:**
 - Prediction computation must not visibly delay list refresh (runs within the existing refresh cycle, not as a blocking step).
@@ -138,7 +138,7 @@ User can choose a prediction mode: **Off** (raw provider position only) or **Est
 For any selected (or top-ranked) aircraft, system shows a plain-language look direction and Elevation Angle (e.g. "Look Northwest, 38°, Elevation 29°"), computed from observer altitude, aircraft altitude, and distance. Realizes UJ-1, UJ-3.
 
 **Consequences (testable):**
-- Computed bearing is accurate to within 5° and Elevation Angle to within 3° of the true geometric value, given valid, non-stale position data from the active Provider. `[ASSUMPTION: tolerance bounds newly proposed, not stated by the user — pending confirmation, see OQ-1.]`
+- Computed bearing is accurate to within 5° and Elevation Angle to within 3° of the true geometric value, given valid, non-stale position data from the active Provider. `[ASSUMPTION: confirmed.]`
 
 #### FR-13: Compass view
 User can switch to a Compass View plotting nearby aircraft around a compass rose; tapping an aircraft opens its detail pane (FR-3).
@@ -146,14 +146,11 @@ User can switch to a Compass View plotting nearby aircraft around a compass rose
 #### FR-14: AR-style directional sky view
 `[ASSUMPTION: deferred to v0.2+ — a stretch feature, not MVP.]` User can view a camera-free, phone-like directional sky display showing aircraft positioned by bearing and elevation, intended for outdoor/laptop use.
 
-### 4.6 Map View
-`[ASSUMPTION: this entire feature is v0.2+ stretch, per the user's explicit Stretch Goals list.]`
+### 4.6 Deferred Features (v0.2+)
+**Description:** These three feature areas have no MVP footprint — grouped together here (rather than three standalone sections) so the MVP/deferred boundary reads clearly. `[ASSUMPTION: all v0.2+ stretch, confirmed with user; not part of MVP.]`
 
 #### FR-15: Interactive map
 User can view nearby aircraft on an OpenStreetMap-based map showing aircraft icons, recent trails, the user's location, and the Prediction Engine's projected path.
-
-### 4.7 Search & Filters
-`[ASSUMPTION: v0.2+ — confirmed with user; not part of MVP.]`
 
 #### FR-16: Search
 User can search for a specific aircraft by flight number, registration, airline, ICAO hex, or airport.
@@ -161,13 +158,10 @@ User can search for a specific aircraft by flight number, registration, airline,
 #### FR-17: List filters
 User can filter the aircraft list by category (military, helicopters, general aviation, cargo, private) and by minimum/maximum altitude or distance.
 
-### 4.8 Notifications
-`[ASSUMPTION: v0.2+ — confirmed with user; not part of MVP.]`
-
 #### FR-18: Interesting-aircraft alerts
 System notifies the user when a nearby aircraft matches a configurable "interesting" list (examples given in discovery: 747, A380, historical Concorde, military, NASA, Antonov, Beluga, Dreamlifter).
 
-### 4.9 Local Cache & Offline Support
+### 4.7 Local Cache & Offline Support
 **Description:** A local SQLite cache backs both performance (avoid re-downloading static metadata) and graceful offline degradation.
 
 #### FR-19: Metadata caching
@@ -181,7 +175,7 @@ When no Provider is reachable, system continues to serve previously cached aircr
 #### FR-21: Local SDR provider (stretch)
 `[ASSUMPTION: v0.2+ per the user's explicit Stretch Goals list.]` System can source live aircraft data with no internet connection via a local `dump1090` instance fed by a user-owned RTL-SDR receiver, implemented as just another Provider (FR-6).
 
-### 4.10 Settings & Configuration
+### 4.8 Settings & Configuration
 **Description:** All the knobs from the features above surface in one settings UI; no manual config-file editing required for normal use (though the underlying format is human-editable TOML — schema in `addendum.md`).
 
 #### FR-22: Settings UI
@@ -197,7 +191,7 @@ User can configure: location/coordinates, Detection Radius, active Provider(s), 
 
 ## 6. Platform & Compatibility
 
-- **Linux only, v1.** No Windows/macOS target planned; `[ASSUMPTION: revisit only if there's actual demand later — not a committed roadmap item.]`
+- **Linux only, v1.** No Windows/macOS target planned. `[ASSUMPTION: revisit only if there's actual demand later — not a committed roadmap item.]`
 - **Wayland-first**, targeting GNOME, KDE Plasma, Hyprland, Sway, COSMIC, River, and Niri, with no X11-specific dependencies.
 - **Native desktop app**, not a web app or mobile app.
 - Distributed via Flatpak, AppImage, and native distro packages (packaging detail in `addendum.md`).
@@ -236,18 +230,17 @@ Kept intentionally lightweight — this is a personal project shipped to GitHub 
 
 ## 10. Open Questions
 
-1. **OQ-1:** FR-12's proposed bearing/elevation tolerance (±5° bearing, ±3° elevation) and FR-10's proposed Medium/Low confidence boundary (180s) were added during the reviewer pass — they weren't specified in discovery. Reasonable defaults, but worth a sanity check before architecture treats them as hard acceptance bounds.
+None outstanding — all resolved (see §11).
 
 ## 11. Assumptions Index
 
 - §4.1 FR-2 — Visibility Score weights are developer-set constants, not user-configurable in v1; the concrete formula is deliberately deferred to architecture, not omitted by oversight.
 - §4.3 FR-7 — ADS-B Exchange is the primary v0.1 Provider, OpenSky the fallback. *(confirmed)*
-- §4.4 FR-10 — Prediction Confidence Medium/Low boundary at 180s Data Age. *(pending — OQ-1)*
+- §4.4 FR-10 — Prediction Confidence Medium/Low boundary at 180s Data Age. *(confirmed)*
 - §4.4 FR-11 — Only Off/Estimated prediction modes are MVP; Advanced/Future are deferred.
-- §4.5 FR-12 — Bearing/elevation tolerance of ±5°/±3°. *(pending — OQ-1)*
+- §4.5 FR-12 — Bearing/elevation tolerance of ±5°/±3°. *(confirmed)*
 - §4.5 FR-14 — AR-style directional view is v0.2+, not MVP.
-- §4.6 — Map View (FR-15) is entirely v0.2+, per explicit Stretch Goals.
-- §4.7, §4.8 — Search/Filters/Notifications deferred to v0.2+. *(confirmed)*
-- §4.9 FR-21 — Local SDR provider is v0.2+.
+- §4.6 — Map View (FR-15), Search/Filters (FR-16, FR-17), and Notifications (FR-18) are all v0.2+, per explicit Stretch Goals / user confirmation.
+- §4.7 FR-21 — Local SDR provider is v0.2+.
 - §6 — Linux-only is a v1 decision, not a permanent exclusion of other platforms.
 - §7 — No telemetry/analytics by default. *(confirmed)*
