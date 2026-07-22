@@ -38,7 +38,22 @@
       "Bash(git -C /home/maxinux/Development/Flightscope status --short)",
       "Bash(npx bmad-method *)",
       "Bash(echo \"exit: $?\")",
-      "Bash(python3 -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(list\\(d.get\\('hooks',{}\\).keys\\(\\)\\)\\)\")"
+      "Bash(python3 -c \"import json,sys; d=json.load\\(sys.stdin\\); print\\(list\\(d.get\\('hooks',{}\\).keys\\(\\)\\)\\)\")",
+      "Bash(python3 /home/maxinux/Development/Flightscope/_bmad/scripts/resolve_customization.py --skill /home/maxinux/Development/Flightscope/.claude/skills/bmad-create-story --key workflow)",
+      "WebFetch(domain:github.com)",
+      "Bash(python3 /home/maxinux/Development/Flightscope/_bmad/scripts/resolve_customization.py --skill /home/maxinux/Development/Flightscope/.claude/skills/bmad-dev-story --key workflow)",
+      "Bash(rustc --version)",
+      "Bash(cargo --version)",
+      "Bash(curl -sI --max-time 5 https://github.com)",
+      "Bash(git clone *)",
+      "Bash(cargo build *)",
+      "Bash(echo \"exit code: $?\")",
+      "Bash(cargo test *)",
+      "Bash(cargo clippy *)",
+      "Bash(rm -rf /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/eframe_template_src *)",
+      "Bash(RUST_LOG=warn timeout 3 ./target/release/flightscope)",
+      "Bash(echo \"exit code \\(124=timeout=still running=good\\): $?\")",
+      "Bash(pkill -f \"target/release/flightscope\")"
     ]
   }
 }
