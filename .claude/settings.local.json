@@ -83,7 +83,20 @@
       "Bash(find ~/.cargo/registry/src -maxdepth 1 -iname \"zbus_macros-*\" -o -iname \"zbus-*\" 2>/dev/null | head -20)",
       "Bash(find / -maxdepth 6 -iname \"zbus_macros-*\")",
       "Bash(find / -maxdepth 8 -path \"*registry/src*zbus*\" -type d)",
-      "Bash(grep -n \"impl.*ObjectPath\\\\|fn as_str\\\\|pub struct OwnedObjectPath\\\\|pub struct ObjectPath\" ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/zbus-5.18.0/../zvariant-*/src/object_path.rs 2>/dev/null | head -20 *)"
+      "Bash(grep -n \"impl.*ObjectPath\\\\|fn as_str\\\\|pub struct OwnedObjectPath\\\\|pub struct ObjectPath\" ~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/zbus-5.18.0/../zvariant-*/src/object_path.rs 2>/dev/null | head -20 *)",
+      "Bash(python3 _bmad/scripts/resolve_customization.py --skill .claude/skills/bmad-dev-story --key workflow)",
+      "Bash(python3 _bmad/scripts/resolve_customization.py --skill .claude/skills/bmad-create-story --key workflow)",
+      "WebFetch(domain:www.adsbexchange.com)",
+      "Bash(echo \"BUILD_EXIT=$?\")",
+      "Read(//tmp/**)",
+      "Bash(rm -rf ~/.config/flightscope)",
+      "Bash(rm -f /tmp/flightscope-run1.log /tmp/flightscope-run2.log)",
+      "Read(//home/maxinux/.config/flightscope/**)",
+      "Bash(python3 _bmad/scripts/resolve_customization.py --skill .claude/skills/bmad-dev-story --key workflow.on_complete)",
+      "Bash(grep -n \": review$\" \"/home/maxinux/Development/Flightscope/_bmad-output/implementation-artifacts/sprint-status.yaml\")",
+      "Bash(grep -v \"^--$\")",
+      "Bash(git -C /home/maxinux/Development/Flightscope log --oneline -5)",
+      "Bash(git -C /home/maxinux/Development/Flightscope log --oneline -10)"
     ]
   }
 }

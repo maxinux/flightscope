@@ -3,11 +3,16 @@
 //! Sole writer of aircraft state (architecture AD-2): owns all
 //! source-fallback decisions (location, provider failover), publishes the
 //! single `DataSourceStatus` value every UI surface reads from, and is the
-//! sole writer of config mutations (AD-7). This story (1.2) only introduces
-//! location-fallback orchestration -- no `AircraftStateManager` struct yet,
-//! Story 1.3+ grows one when there's actual aircraft state to manage.
+//! sole writer of config mutations (AD-7). Story 1.2 introduced
+//! location-fallback orchestration as a free function. Story 1.3 adds the
+//! real `AircraftStateManager` struct -- single-provider only (AC #6);
+//! multi-provider failover and `DataSourceStatus` are FR-8/Story 3.4's job.
 
-use crate::ports::{Location, LocationError, LocationSource};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::domain::NormalizedAircraft;
+use crate::ports::{AircraftProvider, Location, LocationError, LocationSource};
 
 /// All `LocationSource` attempts that failed, in the order they were tried
 /// -- so a caller can see all sources were tried and why each failed, not
@@ -50,6 +55,81 @@ pub fn resolve_location(
         }
     }
     Err(LocationResolutionError { attempts })
+}
+
+/// Holds the latest fetched aircraft snapshot behind shared state, and owns
+/// the background tokio-driven polling loop that keeps it fresh -- the
+/// concrete form of AD-5's "the app layer hands the UI a snapshot (channel
+/// or shared state), not a future." No `ui/` consumer exists yet (Story
+/// 1.4); this story only proves the fetch loop runs, same pattern Story
+/// 1.2's `resolve_location` established for location.
+pub struct AircraftStateManager {
+    snapshot: Arc<Mutex<Vec<NormalizedAircraft>>>,
+}
+
+impl AircraftStateManager {
+    pub fn new() -> Self {
+        Self {
+            snapshot: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    /// The latest fetched aircraft, or empty if no fetch has succeeded yet.
+    pub fn snapshot(&self) -> Vec<NormalizedAircraft> {
+        self.snapshot
+            .lock()
+            .expect("snapshot mutex poisoned")
+            .clone()
+    }
+
+    /// Starts polling `provider` on its own dedicated OS thread running a
+    /// single-threaded tokio runtime -- `eframe::run_native` blocks the main
+    /// thread with its own event loop, so this can't run there (AD-5: never
+    /// block the render loop). Single provider only (AC #6): no
+    /// fallback/failover chain like `resolve_location`'s `Vec<Box<dyn
+    /// LocationSource>>` -- a `ProviderError` is logged and the loop simply
+    /// ticks again, never panicking or tearing down the thread.
+    pub fn start_polling<P>(
+        &self,
+        provider: P,
+        latitude: f64,
+        longitude: f64,
+        radius_km: f64,
+        refresh_interval_s: f64,
+    ) where
+        P: AircraftProvider + Send + 'static,
+    {
+        let snapshot = Arc::clone(&self.snapshot);
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("current-thread tokio runtime should build");
+            runtime.block_on(async move {
+                let mut interval =
+                    tokio::time::interval(Duration::from_secs_f64(refresh_interval_s));
+                loop {
+                    interval.tick().await;
+                    match provider.fetch(latitude, longitude, radius_km).await {
+                        Ok(aircraft) => {
+                            let count = aircraft.len();
+                            *snapshot.lock().expect("snapshot mutex poisoned") = aircraft;
+                            log::info!("Fetched {count} aircraft from {}", provider.name());
+                        }
+                        Err(err) => {
+                            log::warn!("Aircraft fetch from {} failed: {err}", provider.name());
+                        }
+                    }
+                }
+            });
+        });
+    }
+}
+
+impl Default for AircraftStateManager {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[cfg(test)]
@@ -176,5 +256,104 @@ mod tests {
             2,
             "no restart required (FR4) -- calling resolve_location again must re-try, not reuse a cached failure"
         );
+    }
+
+    use crate::ports::ProviderError;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+    struct FakeProvider {
+        calls: Arc<AtomicUsize>,
+        result: fn() -> Result<Vec<NormalizedAircraft>, ProviderError>,
+    }
+
+    impl AircraftProvider for FakeProvider {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn fetch(
+            &self,
+            _latitude: f64,
+            _longitude: f64,
+            _radius_km: f64,
+        ) -> Result<Vec<NormalizedAircraft>, ProviderError> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            (self.result)()
+        }
+    }
+
+    fn sample_aircraft() -> NormalizedAircraft {
+        NormalizedAircraft {
+            icao_hex: "abc123".to_string(),
+            callsign: None,
+            registration: None,
+            aircraft_type: None,
+            manufacturer: None,
+            operator: None,
+            origin: None,
+            destination: None,
+            airline: None,
+            latitude: 1.0,
+            longitude: 2.0,
+            altitude_ft: None,
+            ground_speed_kt: None,
+            vertical_speed_fpm: None,
+            heading_deg: None,
+            squawk: None,
+            category: None,
+            data_timestamp: chrono::Utc::now(),
+        }
+    }
+
+    fn wait_until<F: Fn() -> bool>(check: F, timeout: Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if check() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn snapshot_updates_after_a_successful_fetch() {
+        let manager = AircraftStateManager::new();
+        assert!(manager.snapshot().is_empty());
+
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Ok(vec![sample_aircraft()]),
+        };
+        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05);
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "snapshot should be populated after at least one successful fetch"
+        );
+        assert_eq!(manager.snapshot()[0].icao_hex, "abc123");
+    }
+
+    #[test]
+    fn provider_error_does_not_panic_or_corrupt_existing_snapshot() {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = FakeProvider {
+            calls: Arc::clone(&calls),
+            result: || Err(ProviderError::Unavailable),
+        };
+        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05);
+
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 1,
+                Duration::from_secs(2)
+            ),
+            "fake provider should have been called at least once"
+        );
+        // Still empty -- a failed fetch must not corrupt/replace the
+        // snapshot with garbage, and the polling loop must not have panicked.
+        assert!(manager.snapshot().is_empty());
     }
 }

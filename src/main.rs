@@ -4,7 +4,8 @@
 use flightscope::adapters::location::{
     geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
 };
-use flightscope::app::resolve_location;
+use flightscope::adapters::providers::adsb_exchange::AdsbExchangeSource;
+use flightscope::app::{AircraftStateManager, resolve_location};
 use flightscope::config::{Config, ConfigError, default_config_path};
 use flightscope::ports::{Location, LocationSource};
 
@@ -42,30 +43,40 @@ fn main() -> eframe::Result {
 }
 
 /// Reads config and resolves observer location via the FR4 fallback chain
-/// (manual → Geoclue → GPSD), logging the outcome. Story 1.2 scope: no UI
-/// consumes this yet (Main List doesn't exist until Story 1.4) -- proving
-/// the chain actually runs at startup is this story's job, not wiring it
-/// into rendering.
+/// (manual → Geoclue → GPSD), logging the outcome. Once a location is known,
+/// starts the FR6/FR7 aircraft-fetch loop (Story 1.3) -- can't query
+/// "aircraft near here" without a "here." No UI consumes either result yet
+/// (Main List doesn't exist until Story 1.4) -- proving both chains actually
+/// run at startup is this story's job, not wiring them into rendering.
 fn resolve_and_log_location() {
     let config = load_config_or_default();
     let sources = build_sources(&config);
 
     match resolve_location(&sources) {
-        Ok(location) => log::info!(
-            "Resolved observer location: lat={}, lon={}, alt_m={:?}",
-            location.latitude,
-            location.longitude,
-            location.altitude_m
+        Ok(location) => {
+            log::info!(
+                "Resolved observer location: lat={}, lon={}, alt_m={:?}",
+                location.latitude,
+                location.longitude,
+                location.altitude_m
+            );
+            start_aircraft_polling(&config, &location);
+        }
+        Err(err) => log::warn!(
+            "Could not resolve observer location: {err} -- not starting aircraft polling, no location to query with"
         ),
-        Err(err) => log::warn!("Could not resolve observer location: {err}"),
     }
 }
 
 /// Loads config from the default path. A missing/unreadable/malformed file
 /// falls back to full defaults -- nothing valid to recover. An invalid
-/// `detection_radius_km` is different: the rest of the file parsed fine, so
-/// only the radius is replaced with the default rather than discarding an
-/// otherwise-valid manual `[location]` over a radius typo.
+/// `detection_radius_km` or `refresh_interval_s` is different: the rest of
+/// the file parsed fine, so only the offending field is replaced with its
+/// default rather than discarding an otherwise-valid manual `[location]`
+/// over a single typo. `Config::load` reports only the *first* invalid field
+/// it finds, so the recovered config is also run through `.sanitized()` --
+/// if both fields happened to be invalid in the same file, that catches the
+/// one `load` didn't report.
 fn load_config_or_default() -> Config {
     let config_path = default_config_path();
     match Config::load(&config_path) {
@@ -75,10 +86,14 @@ fn load_config_or_default() -> Config {
                 "Invalid detection_radius_km ({radius}) in {} -- using default radius, keeping other settings",
                 config_path.display()
             );
-            Config {
-                detection_radius_km: Config::default().detection_radius_km,
-                ..*partial
-            }
+            partial.sanitized()
+        }
+        Err(ConfigError::InvalidRefreshInterval { interval, partial }) => {
+            log::warn!(
+                "Invalid refresh_interval_s ({interval}) in {} -- using default refresh interval, keeping other settings",
+                config_path.display()
+            );
+            partial.sanitized()
         }
         Err(err) => {
             log::warn!(
@@ -88,6 +103,23 @@ fn load_config_or_default() -> Config {
             Config::default()
         }
     }
+}
+
+/// Starts the ADS-B Exchange polling loop (single provider only, AC #6) on
+/// its own background thread via `AircraftStateManager::start_polling`. No
+/// handle needs to be kept alive here -- the spawned thread runs
+/// independently of this local `AircraftStateManager`'s lifetime; nothing
+/// reads its snapshot yet (Story 1.4's job).
+fn start_aircraft_polling(config: &Config, location: &Location) {
+    let manager = AircraftStateManager::new();
+    let provider = AdsbExchangeSource::new();
+    manager.start_polling(
+        provider,
+        location.latitude,
+        location.longitude,
+        config.detection_radius_km,
+        config.refresh_interval_s,
+    );
 }
 
 /// Builds the FR4 priority-ordered fallback chain: manual config entry,

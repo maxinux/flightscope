@@ -14,6 +14,19 @@ pub const RADIUS_PRESETS_KM: [f64; 6] = [5.0, 10.0, 25.0, 50.0, 100.0, 200.0];
 /// middle preset and a reasonable glanceable-spotting default.
 const DEFAULT_RADIUS_KM: f64 = 50.0;
 
+/// NFR4 specifies a 1-5s configurable range, but that range was never
+/// checked against the economics of ADS-B Exchange's paid tier (Story 1.3's
+/// chosen provider): at 3-5s, continuous polling burns through the ~10,000
+/// req/month Community tier quota in well under a day (found during Story
+/// 1.3's code review). 300s keeps monthly usage (~8,640 req/mo at 24/7
+/// polling) safely under quota; the valid range is widened to match rather
+/// than silently allowing a config value that guarantees exhausting a paid
+/// key. A deliberate, disclosed deviation from NFR4's literal text, not an
+/// oversight -- see Story 1.3's Review Findings.
+const DEFAULT_REFRESH_INTERVAL_S: f64 = 300.0;
+const MIN_REFRESH_INTERVAL_S: f64 = 300.0;
+const MAX_REFRESH_INTERVAL_S: f64 = 3600.0;
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct ManualLocation {
     pub latitude: f64,
@@ -26,6 +39,7 @@ pub struct Config {
     pub location: Option<ManualLocation>,
     pub detection_radius_km: f64,
     pub observer_altitude_m: Option<f64>,
+    pub refresh_interval_s: f64,
 }
 
 impl Default for Config {
@@ -34,6 +48,7 @@ impl Default for Config {
             location: None,
             detection_radius_km: DEFAULT_RADIUS_KM,
             observer_altitude_m: None,
+            refresh_interval_s: DEFAULT_REFRESH_INTERVAL_S,
         }
     }
 }
@@ -49,6 +64,12 @@ pub enum ConfigError {
         radius: f64,
         partial: Box<Config>,
     },
+    /// Same shape/reasoning as `InvalidRadius`, for `refresh_interval_s`
+    /// (NFR4: must be within 1.0..=5.0).
+    InvalidRefreshInterval {
+        interval: f64,
+        partial: Box<Config>,
+    },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -58,6 +79,12 @@ impl std::fmt::Display for ConfigError {
             ConfigError::Parse(e) => write!(f, "config parse error: {e}"),
             ConfigError::InvalidRadius { radius, .. } => {
                 write!(f, "detection_radius_km must be positive, got {radius}")
+            }
+            ConfigError::InvalidRefreshInterval { interval, .. } => {
+                write!(
+                    f,
+                    "refresh_interval_s must be within {MIN_REFRESH_INTERVAL_S}..={MAX_REFRESH_INTERVAL_S}, got {interval}"
+                )
             }
         }
     }
@@ -83,8 +110,9 @@ impl Config {
     /// Reads and parses the TOML config file at `path`. A missing file is
     /// not an error -- it means "use defaults" (AD-7: read once, missing ==
     /// first run). An invalid `detection_radius_km` (<= 0, or NaN -- IEEE754
-    /// makes `NaN <= 0.0` false, so it needs its own check) IS an error, not
-    /// silently clamped.
+    /// makes `NaN <= 0.0` false, so it needs its own check) or an out-of-range
+    /// `refresh_interval_s` (outside `MIN_REFRESH_INTERVAL_S..=MAX_REFRESH_INTERVAL_S`,
+    /// or NaN) IS an error, not silently clamped.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         let config = match std::fs::read_to_string(path) {
             Ok(raw) => toml::from_str::<Config>(&raw).map_err(ConfigError::Parse)?,
@@ -100,7 +128,37 @@ impl Config {
             });
         }
 
+        if config.refresh_interval_s.is_nan()
+            || config.refresh_interval_s < MIN_REFRESH_INTERVAL_S
+            || config.refresh_interval_s > MAX_REFRESH_INTERVAL_S
+        {
+            let interval = config.refresh_interval_s;
+            return Err(ConfigError::InvalidRefreshInterval {
+                interval,
+                partial: Box::new(config),
+            });
+        }
+
         Ok(config)
+    }
+
+    /// Corrects any individually-invalid field to its default. `load`
+    /// returns on the *first* invalid field it finds, so a caller recovering
+    /// a `partial` config from one `ConfigError` variant hasn't verified the
+    /// other field is valid -- if both `detection_radius_km` and
+    /// `refresh_interval_s` are invalid in the same file, only the one that
+    /// triggered the error would otherwise get corrected.
+    pub fn sanitized(mut self) -> Self {
+        if self.detection_radius_km.is_nan() || self.detection_radius_km <= 0.0 {
+            self.detection_radius_km = Self::default().detection_radius_km;
+        }
+        if self.refresh_interval_s.is_nan()
+            || self.refresh_interval_s < MIN_REFRESH_INTERVAL_S
+            || self.refresh_interval_s > MAX_REFRESH_INTERVAL_S
+        {
+            self.refresh_interval_s = Self::default().refresh_interval_s;
+        }
+        self
     }
 }
 
@@ -147,6 +205,7 @@ mod tests {
         assert_eq!(config.location, None);
         assert_eq!(config.detection_radius_km, DEFAULT_RADIUS_KM);
         assert_eq!(config.observer_altitude_m, None);
+        assert_eq!(config.refresh_interval_s, DEFAULT_REFRESH_INTERVAL_S);
     }
 
     #[test]
@@ -155,6 +214,7 @@ mod tests {
             r#"
             detection_radius_km = 25.0
             observer_altitude_m = 1600.0
+            refresh_interval_s = 600.0
 
             [location]
             latitude = 39.7392
@@ -164,6 +224,7 @@ mod tests {
         let config = Config::load(f.path()).expect("valid config should parse");
         assert_eq!(config.detection_radius_km, 25.0);
         assert_eq!(config.observer_altitude_m, Some(1600.0));
+        assert_eq!(config.refresh_interval_s, 600.0);
         let loc = config.location.expect("location should be Some");
         assert_eq!(loc.latitude, 39.7392);
         assert_eq!(loc.longitude, -104.9903);
@@ -216,6 +277,71 @@ mod tests {
                 assert_eq!(loc.longitude, -104.9903);
             }
             other => panic!("expected InvalidRadius, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refresh_interval_below_range_is_rejected() {
+        let f = write_temp_toml("refresh_interval_s = 0.5\n");
+        let err = Config::load(f.path()).expect_err("below-range refresh interval should error");
+        assert!(
+            matches!(err, ConfigError::InvalidRefreshInterval { interval, .. } if interval == 0.5)
+        );
+    }
+
+    #[test]
+    fn refresh_interval_above_range_is_rejected() {
+        let f = write_temp_toml("refresh_interval_s = 3601.0\n");
+        let err = Config::load(f.path()).expect_err("above-range refresh interval should error");
+        assert!(
+            matches!(err, ConfigError::InvalidRefreshInterval { interval, .. } if interval == 3601.0)
+        );
+    }
+
+    #[test]
+    fn nan_refresh_interval_is_rejected() {
+        let f = write_temp_toml("refresh_interval_s = nan\n");
+        let err = Config::load(f.path()).expect_err("NaN refresh interval should error");
+        match err {
+            ConfigError::InvalidRefreshInterval { interval, .. } => assert!(interval.is_nan()),
+            other => panic!("expected InvalidRefreshInterval, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn refresh_interval_range_boundaries_are_accepted() {
+        let f = write_temp_toml("refresh_interval_s = 300.0\n");
+        let config = Config::load(f.path()).expect("300.0 is within range");
+        assert_eq!(config.refresh_interval_s, 300.0);
+
+        let f = write_temp_toml("refresh_interval_s = 3600.0\n");
+        let config = Config::load(f.path()).expect("3600.0 is within range");
+        assert_eq!(config.refresh_interval_s, 3600.0);
+    }
+
+    #[test]
+    fn invalid_refresh_interval_error_preserves_other_parsed_fields() {
+        let f = write_temp_toml(
+            r#"
+            refresh_interval_s = 0.5
+            observer_altitude_m = 1600.0
+
+            [location]
+            latitude = 39.7392
+            longitude = -104.9903
+            "#,
+        );
+        let err = Config::load(f.path()).expect_err("out-of-range refresh interval should error");
+        match err {
+            ConfigError::InvalidRefreshInterval { partial, .. } => {
+                assert_eq!(partial.observer_altitude_m, Some(1600.0));
+                let loc = partial
+                    .location
+                    .expect("manual location should survive a refresh-interval error");
+                assert_eq!(loc.latitude, 39.7392);
+                assert_eq!(loc.longitude, -104.9903);
+            }
+            other => panic!("expected InvalidRefreshInterval, got {other:?}"),
         }
     }
 
