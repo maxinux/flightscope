@@ -8,6 +8,7 @@
 //! Settings control that lands in Epic 4 Story 4.1.
 
 mod compass;
+mod confidence_badge;
 mod detail;
 mod direction_callout;
 mod main_list;

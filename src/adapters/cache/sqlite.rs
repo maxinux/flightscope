@@ -1,0 +1,282 @@
+//! `Cache` port implementation backed by SQLite (architecture AD-6:
+//! latest-snapshot-shaped, own `CacheError`).
+//!
+//! Unlike this project's network (`adsb_exchange.rs`) and D-Bus
+//! (`geoclue.rs`) adapters -- which have an established "can't meaningfully
+//! unit test real I/O" carve-out, verified manually instead -- SQLite has a
+//! first-class in-memory testing mode (`rusqlite::Connection::open_in_memory`),
+//! so this file is held to the same thorough-unit-testing bar as `domain/`
+//! and `config.rs`, not that carve-out.
+
+use std::path::{Path, PathBuf};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::domain::NormalizedAircraft;
+use crate::ports::{Cache, CacheError};
+
+/// Resolves the cache database file path via XDG conventions:
+/// `$XDG_CACHE_HOME/flightscope/cache.db`, falling back to
+/// `$HOME/.cache/flightscope/cache.db`. Mirrors `config::default_config_path`'s
+/// exact pattern, but under the cache (not config) XDG base dir -- this data
+/// is provider-refetchable and safe to delete, unlike the TOML config.
+pub fn default_cache_db_path() -> PathBuf {
+    let base = std::env::var("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(home).join(".cache")
+        });
+    base.join("flightscope").join("cache.db")
+}
+
+const CREATE_TABLE_SQL: &str = "
+    CREATE TABLE IF NOT EXISTS aircraft_cache (
+        icao_hex TEXT PRIMARY KEY,
+        callsign TEXT,
+        registration TEXT,
+        aircraft_type TEXT,
+        manufacturer TEXT,
+        operator TEXT,
+        origin TEXT,
+        destination TEXT,
+        airline TEXT,
+        latitude REAL NOT NULL,
+        longitude REAL NOT NULL,
+        altitude_ft REAL,
+        ground_speed_kt REAL,
+        vertical_speed_fpm REAL,
+        heading_deg REAL,
+        squawk TEXT,
+        category TEXT,
+        data_timestamp TEXT NOT NULL
+    )";
+
+/// `Cache` implementation backed by a SQLite database file (AD-6).
+pub struct SqliteCache {
+    conn: Connection,
+}
+
+impl SqliteCache {
+    /// Opens (creating if missing) the SQLite database at `path`, creating
+    /// its parent directory first if needed -- `rusqlite::Connection::open`
+    /// fails if the parent doesn't exist, unlike `Config::load`, which only
+    /// ever reads an existing file. Runs the fixed schema's `CREATE TABLE IF
+    /// NOT EXISTS` -- safe to call on every startup (AD-6: "v1 ships a
+    /// single fixed SQLite schema; no migration strategy").
+    pub fn open(path: &Path) -> Result<Self, CacheError> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| CacheError::Unavailable(e.to_string()))?;
+        }
+        let conn = Connection::open(path).map_err(|e| CacheError::Unavailable(e.to_string()))?;
+        Self::from_connection(conn)
+    }
+
+    fn from_connection(conn: Connection) -> Result<Self, CacheError> {
+        conn.execute_batch(CREATE_TABLE_SQL)
+            .map_err(|e| CacheError::QueryFailed(e.to_string()))?;
+        Ok(Self { conn })
+    }
+
+    #[cfg(test)]
+    fn open_in_memory() -> Self {
+        Self::from_connection(
+            Connection::open_in_memory().expect("in-memory connection should open"),
+        )
+        .expect("schema creation should succeed")
+    }
+}
+
+impl Cache for SqliteCache {
+    fn upsert_aircraft(&self, aircraft: &NormalizedAircraft) -> Result<(), CacheError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO aircraft_cache (
+                    icao_hex, callsign, registration, aircraft_type, manufacturer,
+                    operator, origin, destination, airline, latitude, longitude,
+                    altitude_ft, ground_speed_kt, vertical_speed_fpm, heading_deg,
+                    squawk, category, data_timestamp
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                params![
+                    aircraft.icao_hex,
+                    aircraft.callsign,
+                    aircraft.registration,
+                    aircraft.aircraft_type,
+                    aircraft.manufacturer,
+                    aircraft.operator,
+                    aircraft.origin,
+                    aircraft.destination,
+                    aircraft.airline,
+                    aircraft.latitude,
+                    aircraft.longitude,
+                    aircraft.altitude_ft,
+                    aircraft.ground_speed_kt,
+                    aircraft.vertical_speed_fpm,
+                    aircraft.heading_deg,
+                    aircraft.squawk,
+                    aircraft.category,
+                    aircraft.data_timestamp,
+                ],
+            )
+            .map_err(|e| CacheError::QueryFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    fn get_aircraft(&self, icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
+        self.conn
+            .query_row(
+                "SELECT icao_hex, callsign, registration, aircraft_type, manufacturer,
+                        operator, origin, destination, airline, latitude, longitude,
+                        altitude_ft, ground_speed_kt, vertical_speed_fpm, heading_deg,
+                        squawk, category, data_timestamp
+                 FROM aircraft_cache WHERE icao_hex = ?1",
+                params![icao_hex],
+                |row| {
+                    Ok(NormalizedAircraft {
+                        icao_hex: row.get(0)?,
+                        callsign: row.get(1)?,
+                        registration: row.get(2)?,
+                        aircraft_type: row.get(3)?,
+                        manufacturer: row.get(4)?,
+                        operator: row.get(5)?,
+                        origin: row.get(6)?,
+                        destination: row.get(7)?,
+                        airline: row.get(8)?,
+                        latitude: row.get(9)?,
+                        longitude: row.get(10)?,
+                        altitude_ft: row.get(11)?,
+                        ground_speed_kt: row.get(12)?,
+                        vertical_speed_fpm: row.get(13)?,
+                        heading_deg: row.get(14)?,
+                        squawk: row.get(15)?,
+                        category: row.get(16)?,
+                        data_timestamp: row.get(17)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(|e| CacheError::QueryFailed(e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// A temp DB file (and its parent dir) that deletes itself on drop --
+    /// mirrors `config.rs`'s own `TempToml` test-helper pattern exactly.
+    struct TempCacheDb(PathBuf);
+
+    impl TempCacheDb {
+        fn new() -> Self {
+            static COUNTER: AtomicU32 = AtomicU32::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir()
+                .join(format!("flightscope-test-cache-{}-{n}", std::process::id()));
+            Self(dir.join("cache.db"))
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempCacheDb {
+        fn drop(&mut self) {
+            if let Some(parent) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
+        }
+    }
+
+    fn sample_aircraft(icao_hex: &str) -> NormalizedAircraft {
+        NormalizedAircraft {
+            icao_hex: icao_hex.to_string(),
+            callsign: Some("UAL123".to_string()),
+            registration: Some("N12345".to_string()),
+            aircraft_type: Some("B738".to_string()),
+            manufacturer: Some("Boeing".to_string()),
+            operator: Some("United Airlines".to_string()),
+            origin: Some("DEN".to_string()),
+            destination: Some("ORD".to_string()),
+            airline: Some("United".to_string()),
+            latitude: 39.7392,
+            longitude: -104.9903,
+            altitude_ft: Some(35_000.0),
+            ground_speed_kt: Some(450.0),
+            vertical_speed_fpm: Some(-500.0),
+            heading_deg: Some(90.0),
+            squawk: Some("1200".to_string()),
+            category: Some("A3".to_string()),
+            data_timestamp: chrono::DateTime::parse_from_rfc3339("2026-07-23T12:00:00Z")
+                .unwrap()
+                .with_timezone(&chrono::Utc),
+        }
+    }
+
+    #[test]
+    fn get_aircraft_for_never_inserted_icao_hex_returns_none() {
+        let cache = SqliteCache::open_in_memory();
+        assert_eq!(cache.get_aircraft("abc123").unwrap(), None);
+    }
+
+    #[test]
+    fn upsert_then_get_round_trips_every_field() {
+        let cache = SqliteCache::open_in_memory();
+        let aircraft = sample_aircraft("abc123");
+        cache.upsert_aircraft(&aircraft).unwrap();
+        let fetched = cache.get_aircraft("abc123").unwrap();
+        assert_eq!(fetched, Some(aircraft));
+    }
+
+    #[test]
+    fn upsert_then_get_preserves_sub_second_timestamp_precision() {
+        let cache = SqliteCache::open_in_memory();
+        let mut aircraft = sample_aircraft("abc123");
+        aircraft.data_timestamp = chrono::DateTime::parse_from_rfc3339("2026-07-23T12:00:00.123Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        cache.upsert_aircraft(&aircraft).unwrap();
+        let fetched = cache.get_aircraft("abc123").unwrap().unwrap();
+        assert_eq!(fetched.data_timestamp, aircraft.data_timestamp);
+    }
+
+    #[test]
+    fn second_upsert_for_the_same_icao_hex_updates_rather_than_duplicates() {
+        let cache = SqliteCache::open_in_memory();
+        let mut aircraft = sample_aircraft("abc123");
+        cache.upsert_aircraft(&aircraft).unwrap();
+
+        aircraft.callsign = Some("UAL999".to_string());
+        aircraft.altitude_ft = Some(10_000.0);
+        cache.upsert_aircraft(&aircraft).unwrap();
+
+        let count: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM aircraft_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "should update the existing row, not insert a second one"
+        );
+
+        let fetched = cache.get_aircraft("abc123").unwrap().unwrap();
+        assert_eq!(fetched.callsign, Some("UAL999".to_string()));
+        assert_eq!(fetched.altitude_ft, Some(10_000.0));
+    }
+
+    #[test]
+    fn opening_the_same_path_twice_does_not_error() {
+        let temp = TempCacheDb::new();
+        let _first = SqliteCache::open(temp.path()).expect("first open should succeed");
+        let _second = SqliteCache::open(temp.path())
+            .expect("second open (schema already exists) should succeed");
+    }
+
+    #[test]
+    fn default_cache_db_path_ends_in_flightscope_cache_db() {
+        let path = default_cache_db_path();
+        assert!(path.ends_with("flightscope/cache.db"));
+    }
+}

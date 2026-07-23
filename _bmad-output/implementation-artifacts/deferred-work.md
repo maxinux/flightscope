@@ -38,3 +38,11 @@
 
 - **Two aircraft sharing the exact same bearing/distance produce coincident Compass View markers**, and egui's hit-test tie-break always favors the last-iterated (lowest-ranked, since `ranked` is sorted descending) marker — the higher-ranked aircraft's marker becomes the one that's unclickable/unhoverable [src/ui/compass.rs] — deferred, needs a jitter/dedup mechanism disproportionate to how rarely two aircraft would sit at genuinely identical bearing and distance at this app's realistic scale.
 - **The Compass View hover label (callsign + distance) has no offscreen/edge-of-pane clipping awareness** — a marker near the rose's edge can render its label clipped by or overlapping surrounding UI, since egui's painter isn't clipped to the rose's own rect by default [src/ui/compass.rs] — deferred, purely cosmetic; click/hover detection itself is unaffected.
+
+## Deferred from: code review of story-3-2-prediction-confidence-mode (2026-07-23)
+
+- **Main List rows now pack the new Confidence badge onto an already-unwrapped `ui.horizontal` row** (callsign/route + altitude + distance + bearing + badge) [src/ui/main_list.rs] — deferred, same pre-existing category as this file's own already-tracked wrapping/truncation entry above (Story 1.5's review); the badge's short label text ("HIGH"/"MEDIUM"/"LOW") is low-risk relative to the values already flagged there, not a new class of problem.
+
+## Deferred from: code review of story-3-3-local-metadata-cache (2026-07-23)
+
+- **`AircraftStateManager::start_polling` has grown a new parameter in each of the last three stories and is now at 8 arguments** (suppressed via `#[allow(clippy::too_many_arguments)]`) [src/app/mod.rs] — deferred, a `PollConfig`-style params-struct refactor is reasonable, but Stories 3.4/3.5 are both expected to add more parameters here per this project's own established growth pattern; better to shape the refactor once their actual needs are known than guess the right grouping now.

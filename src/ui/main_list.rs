@@ -14,6 +14,7 @@ use eframe::egui;
 use crate::app::{AircraftWithPrediction, ObserverLocationState};
 use crate::domain::{self, NormalizedAircraft};
 
+use super::confidence_badge;
 use super::direction_callout;
 use super::theme;
 
@@ -33,9 +34,8 @@ pub struct RankedAircraft {
     pub distance_km: f64,
     pub bearing_deg: f64,
     pub visibility_score: f64,
-    /// Forward-compatible groundwork for Story 3.2's Confidence badge --
-    /// carried here so it's available on exactly the type that'll need it,
-    /// not rendered from anywhere yet this story.
+    /// Rendered as a Confidence badge (Story 3.2) in `render_row` and
+    /// `render_top_ranked_callout` when present.
     pub prediction: Option<domain::Prediction>,
 }
 
@@ -258,6 +258,10 @@ fn render_top_ranked_callout(
         "Direction Assistance · Top Ranked",
         Some(&identity_line),
     );
+    if let Some(prediction) = &top_ranked.prediction {
+        ui.add_space(theme::spacing::S1);
+        confidence_badge::render(ui, palette, prediction.confidence);
+    }
 }
 
 pub(super) fn render_loading_state(ui: &mut egui::Ui, palette: &theme::Palette) {
@@ -364,6 +368,11 @@ fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraf
                     .font(theme::font_id_ui())
                     .color(palette.ink_secondary),
                 );
+
+                if let Some(prediction) = &entry.prediction {
+                    ui.add_space(theme::spacing::S4);
+                    confidence_badge::render(ui, palette, prediction.confidence);
+                }
             });
         });
 }
@@ -567,20 +576,35 @@ mod tests {
             longitude: 0.0,
             altitude_m: None,
         });
-        let sample_snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
+        // One entry with a prediction (exercises the new Confidence badge
+        // render path, both the per-row badge and the top-ranked callout's
+        // badge, since this is the only/top entry) and one without (keeps
+        // the no-badge branch covered by this same smoke test too).
+        let predicted_snapshot = vec![entry_with_prediction(
+            sample_aircraft("abc123", 0.05, 0.0),
+            domain::Prediction {
+                predicted_latitude: 0.05,
+                predicted_longitude: 0.0,
+                confidence: domain::PredictionConfidence::High,
+            },
+        )];
+        let unpredicted_snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
 
-        let cases: [(Vec<AircraftWithPrediction>, ObserverLocationState); 4] = [
+        let cases: [(Vec<AircraftWithPrediction>, ObserverLocationState); 5] = [
             (Vec::new(), ObserverLocationState::Pending),
             (Vec::new(), ObserverLocationState::Failed),
-            (Vec::new(), resolved.clone()), // Empty state
-            (sample_snapshot, resolved),    // Populated state
+            (Vec::new(), resolved.clone()),           // Empty state
+            (unpredicted_snapshot, resolved.clone()), // Populated state, no badge
+            (predicted_snapshot, resolved),           // Populated state, with badge
         ];
 
-        for (snapshot, state) in cases {
-            egui::__run_test_ui(|ui| {
-                let ctx = ui.ctx().clone();
-                render(ui, &ctx, true, &snapshot, &state, 50.0, None);
-            });
+        for dark_mode in [true, false] {
+            for (snapshot, state) in cases.clone() {
+                egui::__run_test_ui(|ui| {
+                    let ctx = ui.ctx().clone();
+                    render(ui, &ctx, dark_mode, &snapshot, &state, 50.0, None);
+                });
+            }
         }
     }
 

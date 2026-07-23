@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use crate::config::PredictionMode;
 use crate::domain::{self, NormalizedAircraft, Prediction};
-use crate::ports::{AircraftProvider, LocationError, LocationSource};
+use crate::ports::{AircraftProvider, Cache, LocationError, LocationSource};
 
 // Re-exported so `ui/` can depend on `app/`'s public API instead of
 // reaching into `ports/` directly (AD-1: "ui/ depends only on app/'s public
@@ -139,9 +139,22 @@ impl AircraftStateManager {
     /// from the same `NormalizedAircraft` its `Prediction` was computed
     /// from, in one pass, so pairing is correct by construction -- no
     /// separate ICAO-Hex-keyed lookup step is needed.
-    pub fn start_polling<P>(
+    ///
+    /// `cache` is `Option<C>`, not a plain required generic like `P` --
+    /// unlike the provider, a missing/unavailable cache is a fully
+    /// supported, graceful degradation (Story 3.3 AD-6): the app already
+    /// works today with zero cache, so `None` just skips the upsert step
+    /// below rather than blocking anything. Every fetched aircraft is
+    /// upserted into the cache (when present) each cycle -- write failures
+    /// are logged, never panicking or corrupting the snapshot update itself
+    /// (same "logged, loop simply ticks again" resilience shape the
+    /// existing `Err(err) => ...` arm below already uses for provider
+    /// failures).
+    #[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a config-struct wrapper isn't warranted by this story's scope
+    pub fn start_polling<P, C>(
         &self,
         provider: P,
+        cache: Option<C>,
         latitude: f64,
         longitude: f64,
         radius_km: f64,
@@ -149,6 +162,7 @@ impl AircraftStateManager {
         prediction_mode: PredictionMode,
     ) where
         P: AircraftProvider + Send + 'static,
+        C: Cache + Send + 'static,
     {
         let snapshot = Arc::clone(&self.snapshot);
         std::thread::spawn(move || {
@@ -177,11 +191,30 @@ impl AircraftStateManager {
                                     }
                                 })
                                 .collect();
+                            // Publish the snapshot before touching the cache --
+                            // cache writes are synchronous SQLite I/O and
+                            // shouldn't delay how promptly freshly-fetched
+                            // aircraft become visible in the UI. Only clones
+                            // `with_predictions` when a cache is actually
+                            // configured, so the no-cache path (the common
+                            // case today, since main.rs falls back to `None`
+                            // on open failure) pays nothing extra.
+                            let to_cache = cache.as_ref().map(|_| with_predictions.clone());
                             *snapshot
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner()) =
                                 with_predictions;
                             log::info!("Fetched {count} aircraft from {}", provider.name());
+                            if let (Some(cache), Some(to_cache)) = (&cache, to_cache) {
+                                for entry in &to_cache {
+                                    if let Err(err) = cache.upsert_aircraft(&entry.aircraft) {
+                                        log::warn!(
+                                            "Failed to cache aircraft {}: {err}",
+                                            entry.aircraft.icao_hex
+                                        );
+                                    }
+                                }
+                            }
                         }
                         Err(err) => {
                             log::warn!("Aircraft fetch from {} failed: {err}", provider.name());
@@ -348,6 +381,55 @@ mod tests {
         }
     }
 
+    use crate::ports::CacheError;
+
+    /// A `Cache` that always succeeds and does nothing -- for tests that
+    /// aren't about cache behavior and shouldn't need a real one.
+    struct NoOpCache;
+
+    impl Cache for NoOpCache {
+        fn upsert_aircraft(&self, _aircraft: &NormalizedAircraft) -> Result<(), CacheError> {
+            Ok(())
+        }
+        fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
+            Ok(None)
+        }
+    }
+
+    /// A `Cache` that records every `upsert_aircraft` call's argument,
+    /// mirroring `FakeProvider`'s own `calls: Arc<AtomicUsize>` counting
+    /// precedent, but recording the actual data instead of just a count.
+    struct RecordingCache {
+        upserted: Arc<Mutex<Vec<NormalizedAircraft>>>,
+    }
+
+    impl Cache for RecordingCache {
+        fn upsert_aircraft(&self, aircraft: &NormalizedAircraft) -> Result<(), CacheError> {
+            self.upserted
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(aircraft.clone());
+            Ok(())
+        }
+        fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
+            Ok(None)
+        }
+    }
+
+    /// A `Cache` whose writes always fail -- for AC #4: a failing cache
+    /// must not panic the polling loop or prevent the snapshot from
+    /// updating.
+    struct FailingCache;
+
+    impl Cache for FailingCache {
+        fn upsert_aircraft(&self, _aircraft: &NormalizedAircraft) -> Result<(), CacheError> {
+            Err(CacheError::QueryFailed("simulated failure".to_string()))
+        }
+        fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
+            Ok(None)
+        }
+    }
+
     fn sample_aircraft() -> NormalizedAircraft {
         NormalizedAircraft {
             icao_hex: "abc123".to_string(),
@@ -393,7 +475,15 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
             result: || Ok(vec![sample_aircraft()]),
         };
-        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Off);
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
 
         assert!(
             wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
@@ -410,7 +500,15 @@ mod tests {
             calls: Arc::clone(&calls),
             result: || Err(ProviderError::Unavailable),
         };
-        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Off);
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
 
         assert!(
             wait_until(
@@ -438,7 +536,15 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
             result: || Ok(vec![sample_aircraft_with_speed_and_heading()]),
         };
-        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Estimated);
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Estimated,
+        );
 
         assert!(
             wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
@@ -454,12 +560,88 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
             result: || Ok(vec![sample_aircraft_with_speed_and_heading()]),
         };
-        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Off);
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
 
         assert!(
             wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
             "snapshot should be populated after at least one successful fetch"
         );
         assert!(manager.snapshot()[0].prediction.is_none());
+    }
+
+    fn second_sample_aircraft() -> NormalizedAircraft {
+        let mut aircraft = sample_aircraft();
+        aircraft.icao_hex = "def456".to_string();
+        aircraft
+    }
+
+    #[test]
+    fn a_successful_fetch_upserts_every_aircraft_into_the_cache() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Ok(vec![sample_aircraft(), second_sample_aircraft()]),
+        };
+        let upserted = Arc::new(Mutex::new(Vec::new()));
+        let cache = RecordingCache {
+            upserted: Arc::clone(&upserted),
+        };
+        manager.start_polling(
+            provider,
+            Some(cache),
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(
+                || upserted.lock().unwrap().len() >= 2,
+                Duration::from_secs(2)
+            ),
+            "cache should have received an upsert for each fetched aircraft"
+        );
+        let icao_hexes: Vec<String> = upserted
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|a| a.icao_hex.clone())
+            .collect();
+        assert!(icao_hexes.contains(&"abc123".to_string()));
+        assert!(icao_hexes.contains(&"def456".to_string()));
+    }
+
+    #[test]
+    fn a_failing_cache_does_not_panic_or_prevent_the_snapshot_update() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Ok(vec![sample_aircraft()]),
+        };
+        manager.start_polling(
+            provider,
+            Some(FailingCache),
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "snapshot should still update even though every cache write fails"
+        );
+        assert_eq!(manager.snapshot()[0].aircraft.icao_hex, "abc123");
     }
 }

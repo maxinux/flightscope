@@ -116,7 +116,13 @@
       "Bash(grep -n \": review$\" _bmad-output/implementation-artifacts/sprint-status.yaml)",
       "Read(//dev/**)",
       "Bash(awk '/^## Epic 3:/{flag=1} /^## Epic 4:/{flag=0} flag' _bmad-output/planning-artifacts/epics.md)",
-      "Bash(XDG_CONFIG_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdgconfig_3-1 RUST_LOG=info timeout 6 ./target/release/flightscope)"
+      "Bash(XDG_CONFIG_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdgconfig_3-1 RUST_LOG=info timeout 6 ./target/release/flightscope)",
+      "Bash(cargo clean *)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(grep -n \"future \\\\`CacheError\\\\`\\\\|CacheError\" /home/maxinux/Development/Flightscope/src/ports/mod.rs)",
+      "Bash(awk '/^diff --git a\\\\/Cargo.lock/{skip=1} /^diff --git a\\\\/[^C]/{skip=0} !skip')",
+      "Bash(grep -n \"upsert_aircraft\\\\|snapshot\\\\s*$\\\\|\\\\.lock\\(\\)\\\\|transaction\\\\|execute_batch\" /home/maxinux/Development/Flightscope/src/app/mod.rs)",
+      "Bash(awk '/^### Story 3.4:/{flag=1} /^### Story 3.5:/{flag=0} flag' _bmad-output/planning-artifacts/epics.md)"
     ]
   }
 }

@@ -3,6 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use flightscope::adapters::cache::sqlite::{SqliteCache, default_cache_db_path};
 use flightscope::adapters::location::{
     geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
 };
@@ -91,9 +92,18 @@ fn resolve_and_start_polling(
                 location.altitude_m
             );
 
+            let cache = match SqliteCache::open(&default_cache_db_path()) {
+                Ok(cache) => Some(cache),
+                Err(err) => {
+                    log::warn!("Could not open local cache, continuing without it: {err}");
+                    None
+                }
+            };
+
             let provider = AdsbExchangeSource::new();
             manager.start_polling(
                 provider,
+                cache,
                 location.latitude,
                 location.longitude,
                 config.detection_radius_km,

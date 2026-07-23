@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::domain;
 
+use super::confidence_badge;
 use super::direction_callout;
 use super::main_list::RankedAircraft;
 use super::theme;
@@ -80,6 +81,10 @@ pub fn render(
                 "Direction Assistance",
                 None,
             );
+            if let Some(prediction) = &ranked.prediction {
+                ui.add_space(theme::spacing::S1);
+                confidence_badge::render(ui, &palette, prediction.confidence);
+            }
             ui.add_space(theme::spacing::S3);
 
             // Owner/manufacturer/operator/origin/destination always render
@@ -269,6 +274,17 @@ mod tests {
         }
     }
 
+    fn sample_ranked_with_prediction(icao_hex: &str) -> RankedAircraft {
+        RankedAircraft {
+            prediction: Some(domain::Prediction {
+                predicted_latitude: 0.05,
+                predicted_longitude: 0.0,
+                confidence: domain::PredictionConfidence::Medium,
+            }),
+            ..sample_ranked(icao_hex)
+        }
+    }
+
     #[test]
     fn format_eta_renders_minutes_under_an_hour() {
         assert_eq!(format_eta(Some(4.2)), "4.2 min");
@@ -297,5 +313,15 @@ mod tests {
         egui::__run_test_ui(|ui| {
             let _ = render(ui, true, &ranked, 0.0, 0.0, Some(0.0));
         });
+    }
+
+    #[test]
+    fn render_does_not_panic_with_a_prediction() {
+        let ranked = sample_ranked_with_prediction("abc123");
+        for dark_mode in [true, false] {
+            egui::__run_test_ui(|ui| {
+                let _ = render(ui, dark_mode, &ranked, 0.0, 0.0, Some(0.0));
+            });
+        }
     }
 }

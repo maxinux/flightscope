@@ -94,6 +94,7 @@ pub struct Palette {
     pub border_hairline: Color32,
     pub accent_amber: Color32,
     pub accent_cyan: Color32,
+    pub accent_red: Color32,
 }
 
 impl Palette {
@@ -109,6 +110,7 @@ impl Palette {
                 border_hairline: colors::BORDER_HAIRLINE,
                 accent_amber: colors::ACCENT_AMBER,
                 accent_cyan: colors::ACCENT_CYAN,
+                accent_red: colors::ACCENT_RED,
             }
         } else {
             Self {
@@ -121,6 +123,7 @@ impl Palette {
                 border_hairline: colors::BORDER_HAIRLINE_LIGHT,
                 accent_amber: colors::ACCENT_AMBER_LIGHT,
                 accent_cyan: colors::ACCENT_CYAN_LIGHT,
+                accent_red: colors::ACCENT_RED_LIGHT,
             }
         }
     }
@@ -174,6 +177,15 @@ mod tests {
         assert_eq!(
             Palette::for_theme(false).accent_cyan,
             colors::ACCENT_CYAN_LIGHT
+        );
+    }
+
+    #[test]
+    fn palette_wires_accent_red_to_the_correct_dark_light_constant() {
+        assert_eq!(Palette::for_theme(true).accent_red, colors::ACCENT_RED);
+        assert_eq!(
+            Palette::for_theme(false).accent_red,
+            colors::ACCENT_RED_LIGHT
         );
     }
 
@@ -289,6 +301,7 @@ mod tests {
         assert_eq!(rounding::MD, 4);
         assert_eq!(rounding::LG, 8);
         assert_eq!(rounding::DEFAULT, 4);
+        assert_eq!(rounding::FULL, 255);
     }
 
     #[test]

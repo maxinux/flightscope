@@ -1,8 +1,8 @@
 //! Port trait definitions: `AircraftProvider`, `LocationSource`, `Cache`.
 //!
 //! The domain and app layer depend on these traits, never on concrete adapters
-//! (architecture AD-1, AD-3). `Cache` (Story 3.3) is still a stub;
-//! `LocationSource` is populated in Story 1.2, `AircraftProvider` in Story 1.3.
+//! (architecture AD-1, AD-3). `LocationSource` is populated in Story 1.2,
+//! `AircraftProvider` in Story 1.3, `Cache` in Story 3.3.
 
 use crate::domain::NormalizedAircraft;
 
@@ -57,8 +57,8 @@ pub trait LocationSource {
 }
 
 /// `AircraftProvider`'s own dedicated error type (AD-6 discipline, same
-/// precedent `LocationError` set) -- not `LocationError` or a future
-/// `CacheError` reused. Exactly these three variants, named verbatim by the
+/// precedent `LocationError` set) -- not `LocationError` or `CacheError`
+/// reused. Exactly these three variants, named verbatim by the
 /// architecture's Consistency Conventions table. There is no
 /// `PermissionDenied`-equivalent here (unlike `LocationError`); an
 /// API-key/auth failure maps to `Unavailable`, a deliberate choice given
@@ -109,4 +109,47 @@ pub trait AircraftProvider {
         longitude: f64,
         radius_km: f64,
     ) -> impl std::future::Future<Output = Result<Vec<NormalizedAircraft>, ProviderError>>;
+}
+
+/// `Cache`'s own dedicated error type (AD-6 discipline, same precedent
+/// `LocationError`/`ProviderError` set) -- never conflated with
+/// `ProviderError`, so `app/`'s error handling for "a data source failed"
+/// and "the cache failed" stay distinguishable.
+#[derive(Debug)]
+pub enum CacheError {
+    /// The database file/connection could not be opened or reached, with a
+    /// human-readable description (e.g. permission denied, disk full) --
+    /// without this detail, every open failure would otherwise log as the
+    /// same bare "unavailable", indistinguishable from each other.
+    Unavailable(String),
+    /// A specific read/write query failed, with a human-readable description.
+    QueryFailed(String),
+}
+
+impl std::fmt::Display for CacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CacheError::Unavailable(msg) => write!(f, "unavailable: {msg}"),
+            CacheError::QueryFailed(msg) => write!(f, "query failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {}
+
+/// A latest-snapshot-shaped local cache for aircraft metadata (architecture
+/// AD-6): one row per aircraft (keyed by ICAO Hex), upsert semantics -- never
+/// a time-series/track log. Synchronous, not async -- unlike
+/// `AircraftProvider::fetch`, matching `LocationSource::fetch`'s pattern
+/// instead, because the SQLite adapter backing this port (`rusqlite`) is
+/// itself synchronous by design (architecture Stack: "synchronous is fine
+/// for a single-user desktop app").
+pub trait Cache {
+    /// Inserts or updates the cached row for `aircraft.icao_hex`. A second
+    /// call for the same `icao_hex` updates the existing row rather than
+    /// creating a duplicate.
+    fn upsert_aircraft(&self, aircraft: &NormalizedAircraft) -> Result<(), CacheError>;
+    /// Looks up a previously-cached aircraft by ICAO Hex. `Ok(None)` means
+    /// "not cached yet" -- not an error.
+    fn get_aircraft(&self, icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError>;
 }

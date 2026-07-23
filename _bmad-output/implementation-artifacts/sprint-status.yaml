@@ -63,9 +63,9 @@ development_status:
 
   epic-3: in-progress
   3-1-trajectory-prediction-for-delayed-feeds: done
-  3-2-prediction-confidence-mode: backlog
-  3-3-local-metadata-cache: backlog
-  3-4-provider-failure-resilience: backlog
+  3-2-prediction-confidence-mode: done
+  3-3-local-metadata-cache: done
+  3-4-provider-failure-resilience: ready-for-dev
   3-5-offline-degradation: backlog
   epic-3-retrospective: optional
 
