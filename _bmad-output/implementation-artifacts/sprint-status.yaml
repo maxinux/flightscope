@@ -53,11 +53,11 @@ development_status:
   1-2-location-sourcing-detection-radius: done
   1-3-fetch-live-aircraft-data-from-a-provider: done
   1-4-nearby-aircraft-list-ranked-by-visibility-score: done
-  1-5-aircraft-detail-pane: review
+  1-5-aircraft-detail-pane: done
   epic-1-retrospective: optional
 
-  epic-2: backlog
-  2-1-bearing-elevation-direction-assistance: backlog
+  epic-2: in-progress
+  2-1-bearing-elevation-direction-assistance: in-progress
   2-2-compass-view: backlog
   epic-2-retrospective: optional
 

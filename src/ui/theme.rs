@@ -92,6 +92,7 @@ pub struct Palette {
     pub ink_secondary: Color32,
     pub ink_disabled: Color32,
     pub border_hairline: Color32,
+    pub accent_amber: Color32,
 }
 
 impl Palette {
@@ -105,6 +106,7 @@ impl Palette {
                 ink_secondary: colors::INK_SECONDARY,
                 ink_disabled: colors::INK_DISABLED,
                 border_hairline: colors::BORDER_HAIRLINE,
+                accent_amber: colors::ACCENT_AMBER,
             }
         } else {
             Self {
@@ -115,6 +117,7 @@ impl Palette {
                 ink_secondary: colors::INK_SECONDARY_LIGHT,
                 ink_disabled: colors::INK_DISABLED_LIGHT,
                 border_hairline: colors::BORDER_HAIRLINE_LIGHT,
+                accent_amber: colors::ACCENT_AMBER_LIGHT,
             }
         }
     }

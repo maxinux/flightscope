@@ -14,7 +14,6 @@
 
 - **No backoff on `ProviderError::RateLimited`** [src/app/mod.rs] — deferred, architecture's own Deferred section explicitly scopes "provider adapter rate-limit/backoff strategy per source" as each adapter's own future concern, not a structural invariant this story must solve.
 - **`AircraftStateManager::start_polling` has no idempotency guard against being called twice** [src/app/mod.rs] — deferred, not reachable via any current call site (called exactly once); relevant only if a future Settings-driven restart (Epic 4) calls it again.
-- **The `snapshot` mutex has no poison-recovery** [src/app/mod.rs] — deferred, nothing inside the locked region can panic today; relevant once Story 1.4's UI reads `snapshot()` from the render loop.
 - **`AircraftProvider::fetch`'s `radius_km` parameter has no defensive validation at the trait boundary itself** [src/adapters/providers/adsb_exchange.rs] — deferred, not reachable today since the only caller already validates via config; relevant only if a future caller bypasses config validation.
 - **No `JoinHandle` is retained and there's no shutdown path for the polling thread** [src/app/mod.rs] — deferred, already explicitly accepted as fine for this story's scope; relevant once a stop/restart mechanism is needed.
 
@@ -24,3 +23,8 @@
 - **`ranked_aircraft` recomputes `distance_km`/`bearing_deg` a second time inside `domain::visibility_score`, and clones each `NormalizedAircraft` again** [src/ui/main_list.rs] — deferred, bounded/negligible at this app's realistic scale.
 - **`animate_value_with_time` state is never evicted for aircraft that leave the detection radius** [src/ui/main_list.rs] — deferred, unbounded but practically negligible growth for realistic session lengths.
 - **Route rendering only handles `(Some, Some)` for origin/destination** [src/ui/main_list.rs] — deferred, currently unreachable since both fields are always `None` together (Story 1.3 scope boundary); relevant once a future story populates route data.
+
+## Deferred from: code review of story-1-5-aircraft-detail-pane (2026-07-22)
+
+- **`field_row`/`render_row` use plain `ui.horizontal(...)` with no wrapping/truncation for arbitrarily long values** [src/ui/detail.rs, src/ui/main_list.rs] — deferred, cosmetic, largely mitigated once the Detail panel's width-bound patch lands; not worth a wrapping mechanism at this app's realistic data-density.
+- **`render_location_unavailable_state`'s message never surfaces the actual config file path**, though `config::default_config_path()` is already public and used elsewhere [src/ui/main_list.rs] — deferred, pre-existing Story 1.4 code (already through its own review pass) bundled into the Story 1.5 diff only because Story 1.4's implementation was never committed separately until now.

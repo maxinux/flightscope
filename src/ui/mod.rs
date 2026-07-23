@@ -8,6 +8,7 @@
 //! Settings control that lands in Epic 4 Story 4.1.
 
 mod detail;
+mod direction_callout;
 mod main_list;
 mod theme;
 
@@ -150,6 +151,7 @@ impl eframe::App for FlightScopeApp {
                         &ranked,
                         observer.latitude,
                         observer.longitude,
+                        observer.altitude_m,
                     );
                     if close_clicked {
                         self.selected_icao_hex = None;

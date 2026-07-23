@@ -88,6 +88,65 @@ pub fn compass_abbreviation(bearing_deg: f64) -> &'static str {
     DIRECTIONS[index]
 }
 
+/// Maps a bearing to its full-word 8-point compass name (e.g. `"Northwest"`),
+/// for Direction Assistance's plain-language phrasing (FR-12: "Look
+/// Northwest, 38°, Elevation 29°") -- a sibling to `compass_abbreviation`,
+/// not a replacement; Main List rows and Aircraft Detail's Bearing field
+/// keep using the abbreviated form.
+pub fn compass_direction_name(bearing_deg: f64) -> &'static str {
+    const DIRECTIONS: [&str; 8] = [
+        "North",
+        "Northeast",
+        "East",
+        "Southeast",
+        "South",
+        "Southwest",
+        "West",
+        "Northwest",
+    ];
+    let normalized = bearing_deg.rem_euclid(360.0);
+    let index = ((normalized + 22.5) / 45.0) as usize % 8;
+    DIRECTIONS[index]
+}
+
+/// The vertical look-angle from the observer to an aircraft, in degrees
+/// (FR-12's "Elevation 29°"). `atan2(vertical_diff_m, horizontal_distance_m)`
+/// is the exact elevation-angle formula for a local horizontal coordinate
+/// system -- not an approximation -- and safely handles `distance_km == 0.0`
+/// (directly overhead) without a special-case guard, returning ±90°.
+///
+/// `None` if `aircraft_altitude_ft` is missing -- no vertical angle can be
+/// computed without it. `observer_altitude_m` defaults to `0.0` (sea level)
+/// when `None`, matching `Config.observer_altitude_m`'s own default (most
+/// users won't configure this).
+///
+/// The result is **not clamped** -- a negative elevation (aircraft below the
+/// observer's own altitude) is physically valid, not an error case.
+pub fn elevation_deg(
+    observer_altitude_m: Option<f64>,
+    aircraft_altitude_ft: Option<f64>,
+    distance_km: f64,
+) -> Option<f64> {
+    let aircraft_altitude_ft = aircraft_altitude_ft?;
+    let observer_altitude_m = observer_altitude_m.unwrap_or(0.0);
+
+    let aircraft_altitude_m = aircraft_altitude_ft * 0.3048;
+    let vertical_diff_m = aircraft_altitude_m - observer_altitude_m;
+    let horizontal_distance_m = distance_km * 1000.0;
+
+    Some(vertical_diff_m.atan2(horizontal_distance_m).to_degrees())
+}
+
+/// Formats an origin/destination pair as `"{origin} → {destination}"`, or
+/// `"—"` if either is missing -- shared by the Main List row and the Detail
+/// panel so the two surfaces can't drift out of sync on this formatting.
+pub fn format_route(origin: Option<&str>, destination: Option<&str>) -> String {
+    match (origin, destination) {
+        (Some(origin), Some(destination)) => format!("{origin} → {destination}"),
+        _ => "—".to_string(),
+    }
+}
+
 /// Ranks how likely a spotter is to actually see and identify this aircraft
 /// -- the sole sort key for the Main List (FR2), not raw distance.
 ///
@@ -192,7 +251,7 @@ pub fn eta_overhead_minutes(
 ) -> Option<f64> {
     let ground_speed_kt = aircraft.ground_speed_kt?;
     let heading_deg = aircraft.heading_deg?;
-    if ground_speed_kt <= 0.0 {
+    if !ground_speed_kt.is_finite() || !heading_deg.is_finite() || ground_speed_kt <= 0.0 {
         return None;
     }
 
@@ -219,6 +278,18 @@ pub fn eta_overhead_minutes(
     // 1 knot = 1.852 km/h. cos(0deg) = full speed when heading directly at
     // the observer, decaying to 0 as the heading approaches tangential.
     let closing_speed_kmh = ground_speed_kt * 1.852 * angular_diff.to_radians().cos();
+
+    // A heading just under 90 degrees passes the angle guard above but still
+    // yields a near-zero closing speed, which turns a merely-large distance
+    // into a technically-finite but nonsensical multi-hour ETA (AC #5 rules
+    // out "a nonsensical negative/infinite value" -- an absurdly large one is
+    // the same problem in different clothes). Below this floor there's no
+    // meaningful "time until overhead" left to report.
+    const MIN_CLOSING_SPEED_KMH: f64 = 5.0;
+    if closing_speed_kmh < MIN_CLOSING_SPEED_KMH {
+        return None;
+    }
+
     let distance = distance_km(
         observer_latitude,
         observer_longitude,
@@ -235,10 +306,15 @@ pub fn eta_overhead_minutes(
 /// (like the Detail pane) that need the raw elapsed time itself, not a
 /// derived score.
 pub fn data_age_seconds(aircraft: &NormalizedAircraft) -> f64 {
-    chrono::Utc::now()
+    // Clamped at zero -- a `data_timestamp` slightly ahead of the local
+    // clock (plausible clock skew, not exotic) would otherwise display a
+    // nonsensical negative age, same reasoning as `visibility_score`'s
+    // `freshness_score` clamp on this identical underlying computation.
+    (chrono::Utc::now()
         .signed_duration_since(aircraft.data_timestamp)
         .num_milliseconds() as f64
-        / 1000.0
+        / 1000.0)
+        .max(0.0)
 }
 
 #[cfg(test)]
@@ -328,6 +404,64 @@ mod tests {
         assert_eq!(compass_abbreviation(315.0), "NW");
         assert_eq!(compass_abbreviation(359.9), "N");
         assert_eq!(compass_abbreviation(337.5), "N", "boundary rounds to N");
+    }
+
+    #[test]
+    fn compass_direction_name_maps_all_eight_points() {
+        assert_eq!(compass_direction_name(0.0), "North");
+        assert_eq!(compass_direction_name(45.0), "Northeast");
+        assert_eq!(compass_direction_name(90.0), "East");
+        assert_eq!(compass_direction_name(135.0), "Southeast");
+        assert_eq!(compass_direction_name(180.0), "South");
+        assert_eq!(compass_direction_name(225.0), "Southwest");
+        assert_eq!(compass_direction_name(270.0), "West");
+        assert_eq!(compass_direction_name(315.0), "Northwest");
+        assert_eq!(compass_direction_name(359.9), "North");
+    }
+
+    #[test]
+    fn elevation_deg_aircraft_above_observer_matches_hand_computed_atan2() {
+        // 1000m higher than the observer, 10km away horizontally.
+        let elevation =
+            elevation_deg(Some(0.0), Some(1000.0 / 0.3048), 10.0).expect("should compute");
+        let expected = (1000.0_f64 / 10_000.0).atan().to_degrees();
+        assert!(
+            (elevation - expected).abs() < 0.01,
+            "got {elevation}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn elevation_deg_aircraft_below_observer_is_negative() {
+        // Observer at 2000m, aircraft at ~500m, 5km away horizontally.
+        let elevation =
+            elevation_deg(Some(2000.0), Some(500.0 / 0.3048), 5.0).expect("should compute");
+        assert!(elevation < 0.0, "got {elevation}, expected negative");
+    }
+
+    #[test]
+    fn elevation_deg_same_altitude_is_zero() {
+        let elevation =
+            elevation_deg(Some(100.0), Some(100.0 / 0.3048), 5.0).expect("should compute");
+        assert!((elevation - 0.0).abs() < 0.001, "got {elevation}");
+    }
+
+    #[test]
+    fn elevation_deg_directly_overhead_is_ninety_degrees_no_panic() {
+        let elevation = elevation_deg(Some(0.0), Some(1000.0), 0.0).expect("should compute");
+        assert!((elevation - 90.0).abs() < 0.001, "got {elevation}");
+    }
+
+    #[test]
+    fn elevation_deg_missing_aircraft_altitude_is_none() {
+        assert!(elevation_deg(Some(0.0), None, 10.0).is_none());
+    }
+
+    #[test]
+    fn elevation_deg_missing_observer_altitude_defaults_to_sea_level() {
+        let with_none = elevation_deg(None, Some(3280.8), 10.0).expect("should compute");
+        let with_zero = elevation_deg(Some(0.0), Some(3280.8), 10.0).expect("should compute");
+        assert_eq!(with_none, with_zero);
     }
 
     #[test]
@@ -475,6 +609,19 @@ mod tests {
     }
 
     #[test]
+    fn eta_overhead_minutes_near_tangential_heading_with_slow_closing_speed_is_none() {
+        let now = Utc::now();
+        // North of the observer, heading just shy of due-east (89.5deg
+        // angular diff from tangential) at a slow ground speed -- passes the
+        // >= 90deg angle guard but the resulting closing speed is still
+        // near-zero, which previously produced a nonsensical multi-hour ETA
+        // instead of `None`.
+        let mut aircraft = sample_aircraft(1.0, 0.0, Some(10_000.0), Some(90.5), now);
+        aircraft.ground_speed_kt = Some(10.0);
+        assert!(eta_overhead_minutes(&aircraft, 0.0, 0.0).is_none());
+    }
+
+    #[test]
     fn eta_overhead_minutes_missing_ground_speed_is_none() {
         let now = Utc::now();
         let aircraft = sample_aircraft(1.0, 0.0, Some(10_000.0), Some(180.0), now);
@@ -495,5 +642,12 @@ mod tests {
         let aircraft = sample_aircraft(0.0, 0.0, None, None, thirty_seconds_ago);
         let age = data_age_seconds(&aircraft);
         assert!((age - 30.0).abs() < 1.0, "got {age}");
+    }
+
+    #[test]
+    fn data_age_seconds_clamps_to_zero_under_clock_skew() {
+        let ten_seconds_in_the_future = Utc::now() + chrono::Duration::seconds(10);
+        let aircraft = sample_aircraft(0.0, 0.0, None, None, ten_seconds_in_the_future);
+        assert_eq!(data_age_seconds(&aircraft), 0.0);
     }
 }

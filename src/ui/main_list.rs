@@ -14,6 +14,7 @@ use eframe::egui;
 use crate::app::ObserverLocationState;
 use crate::domain::{self, NormalizedAircraft};
 
+use super::direction_callout;
 use super::theme;
 
 /// Fixed per-row height used both to lay out the list and to animate each
@@ -132,6 +133,9 @@ pub fn render(
         return None;
     }
 
+    render_top_ranked_callout(ui, dark_mode, &ranked[0], observer.altitude_m);
+    ui.add_space(theme::spacing::S3);
+
     let total_height = ranked.len() as f32 * ROW_HEIGHT;
     let (container_rect, _response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), total_height),
@@ -178,6 +182,41 @@ pub fn render(
     }
 
     clicked_hex
+}
+
+/// Persistent Direction Assistance callout for the top-ranked aircraft
+/// (FR-12) -- "persistent" means always-rendered without a click, not
+/// pinned above the scroll viewport (story Dev Notes' explicit resolution
+/// of that ambiguous EXPERIENCE.md term). Reuses `ranked` -- the `Vec`
+/// `render` already computed -- no second `ranked_aircraft` call.
+fn render_top_ranked_callout(
+    ui: &mut egui::Ui,
+    dark_mode: bool,
+    top_ranked: &RankedAircraft,
+    observer_altitude_m: Option<f64>,
+) {
+    let elevation = domain::elevation_deg(
+        observer_altitude_m,
+        top_ranked.aircraft.altitude_ft,
+        top_ranked.distance_km,
+    );
+    let airline = top_ranked.aircraft.airline.as_deref().unwrap_or("—");
+    let aircraft_type = top_ranked.aircraft.aircraft_type.as_deref().unwrap_or("—");
+    let route = domain::format_route(
+        top_ranked.aircraft.origin.as_deref(),
+        top_ranked.aircraft.destination.as_deref(),
+    );
+    let callsign = top_ranked.aircraft.callsign.as_deref().unwrap_or("—");
+    let identity_line = format!("{callsign} · {airline} · {aircraft_type} · {route}");
+
+    direction_callout::render(
+        ui,
+        dark_mode,
+        top_ranked.bearing_deg,
+        elevation,
+        "Direction Assistance · Top Ranked",
+        Some(&identity_line),
+    );
 }
 
 fn render_loading_state(ui: &mut egui::Ui, palette: &theme::Palette) {
@@ -239,10 +278,10 @@ fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraf
                     // scope boundary, not a display bug (AC #7).
                     let airline = entry.aircraft.airline.as_deref().unwrap_or("—");
                     let aircraft_type = entry.aircraft.aircraft_type.as_deref().unwrap_or("—");
-                    let route = match (&entry.aircraft.origin, &entry.aircraft.destination) {
-                        (Some(origin), Some(destination)) => format!("{origin} → {destination}"),
-                        _ => "—".to_string(),
-                    };
+                    let route = domain::format_route(
+                        entry.aircraft.origin.as_deref(),
+                        entry.aircraft.destination.as_deref(),
+                    );
                     ui.label(
                         egui::RichText::new(format!("{airline} · {aircraft_type} · {route}"))
                             .font(theme::font_id_ui())
@@ -405,5 +444,114 @@ mod tests {
                 render(ui, &ctx, true, &snapshot, &state, 50.0);
             });
         }
+    }
+
+    /// Runs `render` across three synthetic frames on the same `Context` --
+    /// hover in frame 1, press in frame 2, release in frame 3 -- mirroring
+    /// how a real mouse click arrives across separate input polls. egui's
+    /// hover state for a widget is only available starting the frame *after*
+    /// that widget was first registered (hit-testing needs that frame's full
+    /// layout, which isn't known until it finishes), so a press delivered on
+    /// the very first frame a row exists is not yet seen as "on" that row --
+    /// confirmed empirically: collapsing this to two frames (press+release)
+    /// leaves `is_pointer_button_down_on()` false throughout.
+    fn simulate_click(
+        ctx: &egui::Context,
+        pos: egui::Pos2,
+        snapshot: &[NormalizedAircraft],
+        observer_location: &ObserverLocationState,
+    ) -> Option<String> {
+        let hover = egui::RawInput {
+            events: vec![egui::Event::PointerMoved(pos)],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(hover, |ui| {
+            let ctx = ui.ctx().clone();
+            render(ui, &ctx, true, snapshot, observer_location, 50.0);
+        });
+
+        let press = egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(press, |ui| {
+            let ctx = ui.ctx().clone();
+            render(ui, &ctx, true, snapshot, observer_location, 50.0);
+        });
+
+        let release = egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        };
+        let mut clicked_hex: Option<String> = None;
+        let _ = ctx.run_ui(release, |ui| {
+            let ctx = ui.ctx().clone();
+            clicked_hex = render(ui, &ctx, true, snapshot, observer_location, 50.0);
+        });
+        clicked_hex
+    }
+
+    /// The top-ranked Direction Assistance callout (Story 2.1) now renders
+    /// above the row list, so row 0's rect no longer starts at the root
+    /// `Ui`'s origin. Empirically measured (with the same
+    /// `FontDefinitions::empty()` test setup `simulate_click` itself uses,
+    /// so it's self-consistent) rather than derived from font metrics that
+    /// aren't available without loaded fonts -- same "measure it, don't
+    /// guess it" discipline as `ROW_HEIGHT` itself.
+    const CALLOUT_HEIGHT_FOR_TESTS: f32 = 88.0;
+
+    #[test]
+    fn clicking_a_row_returns_its_icao_hex() {
+        use crate::app::Location;
+
+        let resolved = ObserverLocationState::Resolved(Location {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_m: None,
+        });
+        let snapshot = vec![sample_aircraft("abc123", 0.05, 0.0)];
+
+        // `animate_value_with_time` returns its target value immediately on
+        // a widget's first-ever frame (no prior state to animate from) --
+        // so row 0's rect is deterministic here, unlike in the real app
+        // where re-sorts animate between frames.
+        let click_pos = egui::pos2(10.0, CALLOUT_HEIGHT_FOR_TESTS + ROW_HEIGHT / 2.0);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let clicked_hex = simulate_click(&ctx, click_pos, &snapshot, &resolved);
+        assert_eq!(clicked_hex.as_deref(), Some("abc123"));
+    }
+
+    #[test]
+    fn clicking_empty_space_below_the_rows_returns_none() {
+        use crate::app::Location;
+
+        let resolved = ObserverLocationState::Resolved(Location {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_m: None,
+        });
+        let snapshot = vec![sample_aircraft("abc123", 0.05, 0.0)];
+
+        // Well below the single row's ROW_HEIGHT-tall rect.
+        let click_pos = egui::pos2(10.0, CALLOUT_HEIGHT_FOR_TESTS + ROW_HEIGHT * 5.0);
+
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let clicked_hex = simulate_click(&ctx, click_pos, &snapshot, &resolved);
+        assert_eq!(clicked_hex, None);
     }
 }

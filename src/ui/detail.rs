@@ -12,6 +12,7 @@ use eframe::egui;
 
 use crate::domain;
 
+use super::direction_callout;
 use super::main_list::RankedAircraft;
 use super::theme;
 
@@ -30,6 +31,7 @@ pub fn render(
     ranked: &RankedAircraft,
     observer_latitude: f64,
     observer_longitude: f64,
+    observer_altitude_m: Option<f64>,
 ) -> bool {
     let palette = theme::Palette::for_theme(dark_mode);
     let mut close_clicked = false;
@@ -38,8 +40,15 @@ pub fn render(
         .frame(
             egui::Frame::new()
                 .fill(palette.surface_overlay)
-                .inner_margin(theme::spacing::GUTTER as i8),
+                .inner_margin(theme::spacing::GUTTER as i8)
+                .corner_radius(theme::rounding::MD),
         )
+        // Bounded so the panel can't be dragged down to an illegible width
+        // or up until it squeezes the Main List away entirely -- the
+        // window's own default/min sizes (900x600 / 400x300, `main.rs`) put
+        // this range comfortably within both.
+        .size_range(260.0..=420.0)
+        .default_size(320.0)
         .show_inside(ui, |ui| {
             if ui
                 .button(egui::RichText::new("✕ Close").font(theme::font_id_ui()))
@@ -57,6 +66,21 @@ pub fn render(
                     .color(palette.ink_primary),
             );
             ui.add_space(theme::spacing::S2);
+
+            let elevation = domain::elevation_deg(
+                observer_altitude_m,
+                aircraft.altitude_ft,
+                ranked.distance_km,
+            );
+            direction_callout::render(
+                ui,
+                dark_mode,
+                ranked.bearing_deg,
+                elevation,
+                "Direction Assistance",
+                None,
+            );
+            ui.add_space(theme::spacing::S3);
 
             // Owner/manufacturer/operator/origin/destination always render
             // "—" for now (AC #3): none of ADS-B Exchange's live feed
@@ -88,10 +112,8 @@ pub fn render(
                 aircraft.operator.as_deref().unwrap_or("—"),
             );
 
-            let route = match (&aircraft.origin, &aircraft.destination) {
-                (Some(origin), Some(destination)) => format!("{origin} → {destination}"),
-                _ => "—".to_string(),
-            };
+            let route =
+                domain::format_route(aircraft.origin.as_deref(), aircraft.destination.as_deref());
             field_row(ui, &palette, "Route", &route);
 
             field_row(
@@ -109,6 +131,12 @@ pub fn render(
                     domain::compass_abbreviation(ranked.bearing_deg),
                     ranked.bearing_deg
                 ),
+            );
+            field_row(
+                ui,
+                &palette,
+                "Elevation Angle",
+                &format_elevation(elevation),
             );
             field_row(
                 ui,
@@ -154,8 +182,7 @@ pub fn render(
             field_row(ui, &palette, "Data Age", &format_data_age(data_age));
 
             // No photo section (AC #4) -- no data source exists anywhere.
-            // No Direction Callout (Story 2.1), no Confidence badge (Story
-            // 3.2) -- not this story's job (AC #6).
+            // No Confidence badge (Story 3.2) -- not this story's job.
         });
 
     close_clicked
@@ -183,6 +210,15 @@ fn format_eta(eta_minutes: Option<f64>) -> String {
     match eta_minutes {
         Some(minutes) if minutes < 60.0 => format!("{minutes:.1} min"),
         Some(minutes) => format!("{:.1} hr", minutes / 60.0),
+        None => "—".to_string(),
+    }
+}
+
+/// Formats an elevation angle as `"{deg}°"`, or `"—"` when unavailable
+/// (missing aircraft altitude) -- same shape as `format_eta`/`format_data_age`.
+fn format_elevation(elevation_deg: Option<f64>) -> String {
+    match elevation_deg {
+        Some(elevation) => format!("{elevation:.0}°"),
         None => "—".to_string(),
     }
 }
@@ -258,7 +294,7 @@ mod tests {
     fn render_does_not_panic() {
         let ranked = sample_ranked("abc123");
         egui::__run_test_ui(|ui| {
-            let _ = render(ui, true, &ranked, 0.0, 0.0);
+            let _ = render(ui, true, &ranked, 0.0, 0.0, Some(0.0));
         });
     }
 }

@@ -100,7 +100,16 @@
       "Bash(python3 -)",
       "Bash(cargo tree *)",
       "Bash(rm -f /tmp/flightscope-1.4-run.log)",
-      "Bash(ls ~/.config/flightscope 2>&1; RUST_LOG=info timeout 3 ./target/release/flightscope > /tmp/flightscope-1.4-review-run.log 2>&1 *)"
+      "Bash(ls ~/.config/flightscope 2>&1; RUST_LOG=info timeout 3 ./target/release/flightscope > /tmp/flightscope-1.4-review-run.log 2>&1 *)",
+      "Bash(python3 _bmad/scripts/resolve_customization.py --skill .claude/skills/bmad-code-review --key workflow)",
+      "Bash(grep -n \": review$\" /home/maxinux/Development/Flightscope/_bmad-output/implementation-artifacts/sprint-status.yaml)",
+      "Bash(sed -n '300,400p' ~/.cargo/registry/src/index.crates.io-*/egui-0.34.3/src/containers/panel.rs)",
+      "Bash(sed -n '670,700p' ~/.cargo/registry/src/index.crates.io-*/egui-0.34.3/src/lib.rs)",
+      "Bash(cargo run *)",
+      "Bash(awk '/^## Epic 2:/{flag=1} /^## Epic 3:/{flag=0} flag' _bmad-output/planning-artifacts/epics.md)",
+      "Bash(git -C /home/maxinux/Development/Flightscope rev-parse HEAD)",
+      "Bash(XDG_CONFIG_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdgconfig2 timeout 8 ./target/release/flightscope)",
+      "Bash(echo \"EXIT_CODE=$?\")"
     ]
   }
 }
