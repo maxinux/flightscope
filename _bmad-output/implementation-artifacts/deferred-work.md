@@ -28,3 +28,13 @@
 
 - **`field_row`/`render_row` use plain `ui.horizontal(...)` with no wrapping/truncation for arbitrarily long values** [src/ui/detail.rs, src/ui/main_list.rs] — deferred, cosmetic, largely mitigated once the Detail panel's width-bound patch lands; not worth a wrapping mechanism at this app's realistic data-density.
 - **`render_location_unavailable_state`'s message never surfaces the actual config file path**, though `config::default_config_path()` is already public and used elsewhere [src/ui/main_list.rs] — deferred, pre-existing Story 1.4 code (already through its own review pass) bundled into the Story 1.5 diff only because Story 1.4's implementation was never committed separately until now.
+
+## Deferred from: code review of story-2-1-bearing-elevation-direction-assistance (2026-07-23)
+
+- **No "glow" treatment for the top-ranked/selected aircraft** (DESIGN.md Elevation & Depth: "a subtle accent-colored glow ... rather than a shadow") [src/ui/direction_callout.rs, src/ui/main_list.rs] — deferred, this gap has silently existed since Story 1.4 (no list row ever got it either); egui has no built-in blur/glow primitive, so implementing it well is nontrivial custom painting, not proportionate to this story's data-plumbing scope.
+- **Bearing numbers can display `"360°"` instead of `"0°"`** for bearings very close to the wrap boundary (e.g. `359.96°` rounds to `360` under `{:.0}` display formatting) [src/ui/main_list.rs, src/ui/detail.rs] — deferred, pre-existing Story 1.4/1.5 code; only the new `direction_callout.rs` instance of this same bug was in scope to fix in this review.
+
+## Deferred from: code review of story-2-2-compass-view (2026-07-23)
+
+- **Two aircraft sharing the exact same bearing/distance produce coincident Compass View markers**, and egui's hit-test tie-break always favors the last-iterated (lowest-ranked, since `ranked` is sorted descending) marker — the higher-ranked aircraft's marker becomes the one that's unclickable/unhoverable [src/ui/compass.rs] — deferred, needs a jitter/dedup mechanism disproportionate to how rarely two aircraft would sit at genuinely identical bearing and distance at this app's realistic scale.
+- **The Compass View hover label (callsign + distance) has no offscreen/edge-of-pane clipping awareness** — a marker near the rose's edge can render its label clipped by or overlapping surrounding UI, since egui's painter isn't clipped to the rose's own rect by default [src/ui/compass.rs] — deferred, purely cosmetic; click/hover detection itself is unaffected.

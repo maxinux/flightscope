@@ -74,7 +74,7 @@ pub fn render(
             );
             direction_callout::render(
                 ui,
-                dark_mode,
+                &palette,
                 ranked.bearing_deg,
                 elevation,
                 "Direction Assistance",
@@ -265,6 +265,7 @@ mod tests {
             distance_km: 5.5,
             bearing_deg: 0.0,
             visibility_score: 0.5,
+            prediction: None,
         }
     }
 

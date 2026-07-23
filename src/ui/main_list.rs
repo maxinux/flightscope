@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use eframe::egui;
 
 // Depends on `app/`'s public API, not `ports::Location` directly (AD-1).
-use crate::app::ObserverLocationState;
+use crate::app::{AircraftWithPrediction, ObserverLocationState};
 use crate::domain::{self, NormalizedAircraft};
 
 use super::direction_callout;
@@ -33,10 +33,21 @@ pub struct RankedAircraft {
     pub distance_km: f64,
     pub bearing_deg: f64,
     pub visibility_score: f64,
+    /// Forward-compatible groundwork for Story 3.2's Confidence badge --
+    /// carried here so it's available on exactly the type that'll need it,
+    /// not rendered from anywhere yet this story.
+    pub prediction: Option<domain::Prediction>,
 }
 
 /// Filters `snapshot` to aircraft within `detection_radius_km` (AC #1) and
 /// sorts descending by Visibility Score (AC #2) -- not raw distance.
+///
+/// `distance_km`/`bearing_deg` are computed from each entry's *effective*
+/// position -- the predicted position when one exists, else the raw fix
+/// (AC #2) -- so a delayed feed's displayed position and radius filtering
+/// both reflect the projection. `visibility_score` deliberately keeps using
+/// the *raw* position (`&entry.aircraft`) unchanged -- AC #7's explicit
+/// ranking/display boundary, not an inconsistency.
 ///
 /// Deduplicates by `icao_hex`, keeping the first (i.e. after sorting, the
 /// highest-scored) occurrence -- a malformed provider record with a
@@ -44,37 +55,43 @@ pub struct RankedAircraft {
 /// row-animation `Id` (both keyed by `icao_hex`), fighting over one
 /// animated position.
 pub fn ranked_aircraft(
-    snapshot: &[NormalizedAircraft],
+    snapshot: &[AircraftWithPrediction],
     observer_latitude: f64,
     observer_longitude: f64,
     detection_radius_km: f64,
 ) -> Vec<RankedAircraft> {
     let mut ranked: Vec<RankedAircraft> = snapshot
         .iter()
-        .map(|aircraft| {
+        .map(|entry| {
+            let (effective_latitude, effective_longitude) = entry
+                .prediction
+                .as_ref()
+                .map(|p| (p.predicted_latitude, p.predicted_longitude))
+                .unwrap_or((entry.aircraft.latitude, entry.aircraft.longitude));
             let distance_km = domain::distance_km(
                 observer_latitude,
                 observer_longitude,
-                aircraft.latitude,
-                aircraft.longitude,
+                effective_latitude,
+                effective_longitude,
             );
             let bearing_deg = domain::bearing_deg(
                 observer_latitude,
                 observer_longitude,
-                aircraft.latitude,
-                aircraft.longitude,
+                effective_latitude,
+                effective_longitude,
             );
             let visibility_score = domain::visibility_score(
-                aircraft,
+                &entry.aircraft,
                 observer_latitude,
                 observer_longitude,
                 detection_radius_km,
             );
             RankedAircraft {
-                aircraft: aircraft.clone(),
+                aircraft: entry.aircraft.clone(),
                 distance_km,
                 bearing_deg,
                 visibility_score,
+                prediction: entry.prediction.clone(),
             }
         })
         .filter(|ranked| ranked.distance_km <= detection_radius_km)
@@ -103,9 +120,10 @@ pub fn render(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
     dark_mode: bool,
-    aircraft_snapshot: &[NormalizedAircraft],
+    aircraft_snapshot: &[AircraftWithPrediction],
     observer_location: &ObserverLocationState,
     detection_radius_km: f64,
+    selected_icao_hex: Option<&str>,
 ) -> Option<String> {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -133,7 +151,12 @@ pub fn render(
         return None;
     }
 
-    render_top_ranked_callout(ui, dark_mode, &ranked[0], observer.altitude_m);
+    let the_one_hex = the_one_icao_hex(&ranked, selected_icao_hex);
+    let the_one = ranked
+        .iter()
+        .find(|entry| entry.aircraft.icao_hex == the_one_hex)
+        .unwrap_or(&ranked[0]);
+    render_top_ranked_callout(ui, &palette, the_one, observer.altitude_m);
     ui.add_space(theme::spacing::S3);
 
     let total_height = ranked.len() as f32 * ROW_HEIGHT;
@@ -184,14 +207,32 @@ pub fn render(
     clicked_hex
 }
 
-/// Persistent Direction Assistance callout for the top-ranked aircraft
-/// (FR-12) -- "persistent" means always-rendered without a click, not
-/// pinned above the scroll viewport (story Dev Notes' explicit resolution
-/// of that ambiguous EXPERIENCE.md term). Reuses `ranked` -- the `Vec`
-/// `render` already computed -- no second `ranked_aircraft` call.
+/// Resolves which aircraft is "the one": the explicitly selected one if
+/// it's still present in `ranked`, otherwise the top-ranked (index 0,
+/// already sorted descending by Visibility Score) one. Shared by this
+/// module's own Direction Assistance callout and `compass.rs`'s marker
+/// coloring so the two surfaces can't drift out of sync on which aircraft
+/// that is (Story 2.2 review: they previously disagreed, since this
+/// module's callout used to ignore selection entirely). `ranked` must be
+/// non-empty -- callers already return early when it's empty.
+pub(super) fn the_one_icao_hex<'a>(
+    ranked: &'a [RankedAircraft],
+    selected_icao_hex: Option<&'a str>,
+) -> &'a str {
+    selected_icao_hex
+        .filter(|hex| ranked.iter().any(|entry| entry.aircraft.icao_hex == *hex))
+        .unwrap_or(ranked[0].aircraft.icao_hex.as_str())
+}
+
+/// Persistent Direction Assistance callout for "the one" aircraft (FR-12)
+/// -- the selected aircraft if any, otherwise the top-ranked one (see
+/// `the_one_icao_hex`). "Persistent" means always-rendered without a
+/// click, not pinned above the scroll viewport (story Dev Notes' explicit
+/// resolution of that ambiguous EXPERIENCE.md term). Reuses `ranked` -- the
+/// `Vec` `render` already computed -- no second `ranked_aircraft` call.
 fn render_top_ranked_callout(
     ui: &mut egui::Ui,
-    dark_mode: bool,
+    palette: &theme::Palette,
     top_ranked: &RankedAircraft,
     observer_altitude_m: Option<f64>,
 ) {
@@ -211,7 +252,7 @@ fn render_top_ranked_callout(
 
     direction_callout::render(
         ui,
-        dark_mode,
+        palette,
         top_ranked.bearing_deg,
         elevation,
         "Direction Assistance · Top Ranked",
@@ -219,7 +260,7 @@ fn render_top_ranked_callout(
     );
 }
 
-fn render_loading_state(ui: &mut egui::Ui, palette: &theme::Palette) {
+pub(super) fn render_loading_state(ui: &mut egui::Ui, palette: &theme::Palette) {
     // Brief skeleton-row placeholders, no spinner/logo splash -- PRD's <2s
     // cold-start target makes a heavy loading state more noticeable than
     // the load itself (EXPERIENCE.md State Patterns).
@@ -237,7 +278,7 @@ fn render_loading_state(ui: &mut egui::Ui, palette: &theme::Palette) {
     }
 }
 
-fn render_location_unavailable_state(ui: &mut egui::Ui, palette: &theme::Palette) {
+pub(super) fn render_location_unavailable_state(ui: &mut egui::Ui, palette: &theme::Palette) {
     ui.add_space(theme::spacing::S4);
     ui.label(
         egui::RichText::new(
@@ -248,7 +289,11 @@ fn render_location_unavailable_state(ui: &mut egui::Ui, palette: &theme::Palette
     );
 }
 
-fn render_empty_state(ui: &mut egui::Ui, palette: &theme::Palette, detection_radius_km: f64) {
+pub(super) fn render_empty_state(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    detection_radius_km: f64,
+) {
     ui.add_space(theme::spacing::S4);
     ui.label(
         egui::RichText::new(format!("No aircraft within {detection_radius_km} km."))
@@ -350,6 +395,28 @@ mod tests {
         }
     }
 
+    /// Wraps a `NormalizedAircraft` as an unpredicted snapshot entry --
+    /// what `ranked_aircraft` now takes instead of a bare `NormalizedAircraft`
+    /// slice (Story 3.1). Most tests don't care about prediction, hence this
+    /// always-`None` convenience; `entry_with_prediction` below is for the
+    /// tests that do.
+    fn entry(aircraft: NormalizedAircraft) -> AircraftWithPrediction {
+        AircraftWithPrediction {
+            aircraft,
+            prediction: None,
+        }
+    }
+
+    fn entry_with_prediction(
+        aircraft: NormalizedAircraft,
+        prediction: domain::Prediction,
+    ) -> AircraftWithPrediction {
+        AircraftWithPrediction {
+            aircraft,
+            prediction: Some(prediction),
+        }
+    }
+
     #[test]
     fn empty_snapshot_returns_empty() {
         let ranked = ranked_aircraft(&[], 0.0, 0.0, 50.0);
@@ -360,8 +427,8 @@ mod tests {
     fn filters_out_aircraft_beyond_detection_radius() {
         // ~1.1 degrees latitude is ~122km -- well past a 50km radius.
         let snapshot = vec![
-            sample_aircraft("near", 0.05, 0.0), // ~5.5km, within radius
-            sample_aircraft("far", 1.1, 0.0),   // ~122km, outside radius
+            entry(sample_aircraft("near", 0.05, 0.0)), // ~5.5km, within radius
+            entry(sample_aircraft("far", 1.1, 0.0)),   // ~122km, outside radius
         ];
         let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
         assert_eq!(ranked.len(), 1);
@@ -371,14 +438,14 @@ mod tests {
     #[test]
     fn sorts_descending_by_visibility_score() {
         let snapshot = vec![
-            NormalizedAircraft {
+            entry(NormalizedAircraft {
                 altitude_ft: Some(900.0), // low -> low score
                 ..sample_aircraft("low", 0.05, 0.0)
-            },
-            NormalizedAircraft {
+            }),
+            entry(NormalizedAircraft {
                 altitude_ft: Some(30_000.0), // high -> high score
                 ..sample_aircraft("high", 0.05, 0.0)
-            },
+            }),
         ];
         let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
         assert_eq!(ranked.len(), 2);
@@ -388,7 +455,7 @@ mod tests {
 
     #[test]
     fn each_entry_carries_its_computed_distance_and_bearing() {
-        let snapshot = vec![sample_aircraft("abc123", 1.0, 0.0)];
+        let snapshot = vec![entry(sample_aircraft("abc123", 1.0, 0.0))];
         let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 200.0);
         assert_eq!(ranked.len(), 1);
         assert!((ranked[0].distance_km - 111.19).abs() < 0.1);
@@ -398,14 +465,14 @@ mod tests {
     #[test]
     fn duplicate_icao_hex_is_deduplicated_keeping_the_highest_score() {
         let snapshot = vec![
-            NormalizedAircraft {
+            entry(NormalizedAircraft {
                 altitude_ft: Some(900.0), // low -> low score
                 ..sample_aircraft("dupe", 0.05, 0.0)
-            },
-            NormalizedAircraft {
+            }),
+            entry(NormalizedAircraft {
                 altitude_ft: Some(30_000.0), // high -> high score
                 ..sample_aircraft("dupe", 0.05, 0.0)
-            },
+            }),
         ];
         let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
         assert_eq!(
@@ -421,6 +488,77 @@ mod tests {
     }
 
     #[test]
+    fn the_one_prefers_the_selected_aircraft_when_present() {
+        let snapshot = vec![
+            entry(NormalizedAircraft {
+                altitude_ft: Some(30_000.0), // high -> top-ranked
+                ..sample_aircraft("top", 0.05, 0.0)
+            }),
+            entry(NormalizedAircraft {
+                altitude_ft: Some(900.0), // low -> not top-ranked
+                ..sample_aircraft("other", 0.05, 0.0)
+            }),
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(the_one_icao_hex(&ranked, Some("other")), "other");
+    }
+
+    #[test]
+    fn the_one_falls_back_to_top_ranked_when_nothing_selected() {
+        let snapshot = vec![
+            entry(NormalizedAircraft {
+                altitude_ft: Some(30_000.0),
+                ..sample_aircraft("top", 0.05, 0.0)
+            }),
+            entry(NormalizedAircraft {
+                altitude_ft: Some(900.0),
+                ..sample_aircraft("other", 0.05, 0.0)
+            }),
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(the_one_icao_hex(&ranked, None), "top");
+    }
+
+    #[test]
+    fn the_one_falls_back_to_top_ranked_when_selected_aircraft_is_gone() {
+        let snapshot = vec![entry(sample_aircraft("top", 0.05, 0.0))];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(the_one_icao_hex(&ranked, Some("vanished")), "top");
+    }
+
+    #[test]
+    fn a_prediction_determines_the_effective_distance_and_bearing_used_for_ranking() {
+        // Raw fix is due north at ~11km (well within a 50km radius), but the
+        // projected position is due east and just past the radius -- if
+        // `ranked_aircraft` used the raw position for distance/bearing (a
+        // regression back to pre-Story-3.1 behavior), this would incorrectly
+        // survive the radius filter and show a "due north" bearing. AC #2:
+        // the *effective* (predicted) position must drive both.
+        let raw = sample_aircraft("predicted", 0.1, 0.0); // ~11km due north
+        let prediction = domain::Prediction {
+            predicted_latitude: 0.0,
+            predicted_longitude: 0.5, // ~55km due east -- past the radius
+            confidence: domain::PredictionConfidence::High,
+        };
+        let snapshot = vec![entry_with_prediction(raw, prediction)];
+
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert!(
+            ranked.is_empty(),
+            "predicted position is past the radius, raw position is not -- \
+             the predicted position must be what's filtered on"
+        );
+
+        let ranked_wide = ranked_aircraft(&snapshot, 0.0, 0.0, 200.0);
+        assert_eq!(ranked_wide.len(), 1);
+        assert!(
+            (ranked_wide[0].bearing_deg - 90.0).abs() < 1.0,
+            "expected due east (predicted), got {}",
+            ranked_wide[0].bearing_deg
+        );
+    }
+
+    #[test]
     fn render_does_not_panic_for_any_state() {
         use crate::app::Location;
 
@@ -429,9 +567,9 @@ mod tests {
             longitude: 0.0,
             altitude_m: None,
         });
-        let sample_snapshot = vec![sample_aircraft("abc123", 0.05, 0.0)];
+        let sample_snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
 
-        let cases: [(Vec<NormalizedAircraft>, ObserverLocationState); 4] = [
+        let cases: [(Vec<AircraftWithPrediction>, ObserverLocationState); 4] = [
             (Vec::new(), ObserverLocationState::Pending),
             (Vec::new(), ObserverLocationState::Failed),
             (Vec::new(), resolved.clone()), // Empty state
@@ -441,7 +579,7 @@ mod tests {
         for (snapshot, state) in cases {
             egui::__run_test_ui(|ui| {
                 let ctx = ui.ctx().clone();
-                render(ui, &ctx, true, &snapshot, &state, 50.0);
+                render(ui, &ctx, true, &snapshot, &state, 50.0, None);
             });
         }
     }
@@ -458,7 +596,7 @@ mod tests {
     fn simulate_click(
         ctx: &egui::Context,
         pos: egui::Pos2,
-        snapshot: &[NormalizedAircraft],
+        snapshot: &[AircraftWithPrediction],
         observer_location: &ObserverLocationState,
     ) -> Option<String> {
         let hover = egui::RawInput {
@@ -467,7 +605,7 @@ mod tests {
         };
         let _ = ctx.run_ui(hover, |ui| {
             let ctx = ui.ctx().clone();
-            render(ui, &ctx, true, snapshot, observer_location, 50.0);
+            render(ui, &ctx, true, snapshot, observer_location, 50.0, None);
         });
 
         let press = egui::RawInput {
@@ -481,7 +619,7 @@ mod tests {
         };
         let _ = ctx.run_ui(press, |ui| {
             let ctx = ui.ctx().clone();
-            render(ui, &ctx, true, snapshot, observer_location, 50.0);
+            render(ui, &ctx, true, snapshot, observer_location, 50.0, None);
         });
 
         let release = egui::RawInput {
@@ -496,7 +634,7 @@ mod tests {
         let mut clicked_hex: Option<String> = None;
         let _ = ctx.run_ui(release, |ui| {
             let ctx = ui.ctx().clone();
-            clicked_hex = render(ui, &ctx, true, snapshot, observer_location, 50.0);
+            clicked_hex = render(ui, &ctx, true, snapshot, observer_location, 50.0, None);
         });
         clicked_hex
     }
@@ -519,7 +657,7 @@ mod tests {
             longitude: 0.0,
             altitude_m: None,
         });
-        let snapshot = vec![sample_aircraft("abc123", 0.05, 0.0)];
+        let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
 
         // `animate_value_with_time` returns its target value immediately on
         // a widget's first-ever frame (no prior state to animate from) --
@@ -543,7 +681,7 @@ mod tests {
             longitude: 0.0,
             altitude_m: None,
         });
-        let snapshot = vec![sample_aircraft("abc123", 0.05, 0.0)];
+        let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
 
         // Well below the single row's ROW_HEIGHT-tall rect.
         let click_pos = egui::pos2(10.0, CALLOUT_HEIGHT_FOR_TESTS + ROW_HEIGHT * 5.0);

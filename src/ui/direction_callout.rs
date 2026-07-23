@@ -24,16 +24,18 @@ use super::theme;
 /// callsign/type/route subline below the numbers -- used on Main List so
 /// "top-ranked" is unambiguous about which aircraft it refers to; `None` on
 /// Aircraft Detail, which doesn't need it.
+///
+/// Takes an already-resolved `&theme::Palette` rather than `dark_mode: bool`
+/// -- both call sites already build one from the same `dark_mode` value, so
+/// resolving a second one here would be pure duplicate work.
 pub fn render(
     ui: &mut egui::Ui,
-    dark_mode: bool,
+    palette: &theme::Palette,
     bearing_deg: f64,
     elevation_deg: Option<f64>,
     label: &str,
     identity_line: Option<&str>,
 ) {
-    let palette = theme::Palette::for_theme(dark_mode);
-
     egui::Frame::new()
         .fill(palette.surface_overlay)
         .stroke(egui::Stroke::new(1.0_f32, palette.border_hairline))
@@ -57,7 +59,7 @@ pub fn render(
                 );
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(format!("{bearing_deg:.0}°"))
+                        egui::RichText::new(format_bearing(bearing_deg))
                             .font(theme::font_id_data_lg())
                             .color(palette.accent_amber),
                     );
@@ -90,9 +92,26 @@ pub fn render(
         });
 }
 
+/// Rounds and wraps a bearing into `[0, 360)` before display -- rounding a
+/// raw bearing close to the wrap boundary (e.g. `359.96°`) can otherwise
+/// display `"360°"`, disagreeing with `compass_direction_name`'s own
+/// `rem_euclid`-then-round handling of the same value (which correctly
+/// still says "North").
+fn format_bearing(bearing_deg: f64) -> String {
+    let rounded = bearing_deg.round().rem_euclid(360.0);
+    format!("{rounded:.0}°")
+}
+
 fn format_elevation(elevation_deg: Option<f64>) -> String {
     match elevation_deg {
-        Some(elevation) => format!("{elevation:.0}°"),
+        // `-0.3.round()` is `-0.0`, and `-0.0 == 0.0` in IEEE-754 -- but
+        // `format!("{:.0}", -0.0)` still prints the sign, so a small
+        // negative elevation would otherwise display as "-0°".
+        Some(elevation) => {
+            let rounded = elevation.round();
+            let rounded = if rounded == 0.0 { 0.0 } else { rounded };
+            format!("{rounded:.0}°")
+        }
         None => "—".to_string(),
     }
 }
@@ -109,11 +128,25 @@ mod tests {
     }
 
     #[test]
+    fn format_elevation_normalizes_negative_zero() {
+        assert_eq!(format_elevation(Some(-0.3)), "0°");
+        assert_eq!(format_elevation(Some(-0.49)), "0°");
+    }
+
+    #[test]
+    fn format_bearing_wraps_near_the_360_boundary() {
+        assert_eq!(format_bearing(359.96), "0°");
+        assert_eq!(format_bearing(0.2), "0°");
+        assert_eq!(format_bearing(180.4), "180°");
+    }
+
+    #[test]
     fn render_does_not_panic_with_elevation_and_identity() {
+        let palette = theme::Palette::for_theme(true);
         egui::__run_test_ui(|ui| {
             render(
                 ui,
-                true,
+                &palette,
                 318.0,
                 Some(29.0),
                 "Direction Assistance · Top Ranked",
@@ -124,8 +157,36 @@ mod tests {
 
     #[test]
     fn render_does_not_panic_without_elevation_or_identity() {
+        let palette = theme::Palette::for_theme(false);
         egui::__run_test_ui(|ui| {
-            render(ui, false, 38.0, None, "Direction Assistance", None);
+            render(ui, &palette, 38.0, None, "Direction Assistance", None);
+        });
+    }
+
+    /// The two combinations that never actually occur at either real call
+    /// site (Aircraft Detail always passes `identity_line: None`, Main List
+    /// always passes `Some`) -- exercised here so the untested-in-production
+    /// combinations aren't also untested-in-CI.
+    #[test]
+    fn render_does_not_panic_with_elevation_but_no_identity() {
+        let palette = theme::Palette::for_theme(true);
+        egui::__run_test_ui(|ui| {
+            render(ui, &palette, 90.0, Some(45.0), "Direction Assistance", None);
+        });
+    }
+
+    #[test]
+    fn render_does_not_panic_with_identity_but_no_elevation() {
+        let palette = theme::Palette::for_theme(false);
+        egui::__run_test_ui(|ui| {
+            render(
+                ui,
+                &palette,
+                200.0,
+                None,
+                "Direction Assistance · Top Ranked",
+                Some("UAL742 · — · B738 · —"),
+            );
         });
     }
 }

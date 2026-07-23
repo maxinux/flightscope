@@ -41,7 +41,7 @@
 # - Retrospective appends its action items to action_items; sprint-status surfaces open ones
 
 generated: 2026-07-21
-last_updated: 2026-07-22
+last_updated: 2026-07-23
 project: FlightScope
 project_key: NOKEY
 tracking_system: file-system
@@ -57,12 +57,12 @@ development_status:
   epic-1-retrospective: optional
 
   epic-2: in-progress
-  2-1-bearing-elevation-direction-assistance: in-progress
-  2-2-compass-view: backlog
+  2-1-bearing-elevation-direction-assistance: done
+  2-2-compass-view: done
   epic-2-retrospective: optional
 
-  epic-3: backlog
-  3-1-trajectory-prediction-for-delayed-feeds: backlog
+  epic-3: in-progress
+  3-1-trajectory-prediction-for-delayed-feeds: done
   3-2-prediction-confidence-mode: backlog
   3-3-local-metadata-cache: backlog
   3-4-provider-failure-resilience: backlog

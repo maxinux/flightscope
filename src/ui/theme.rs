@@ -93,6 +93,7 @@ pub struct Palette {
     pub ink_disabled: Color32,
     pub border_hairline: Color32,
     pub accent_amber: Color32,
+    pub accent_cyan: Color32,
 }
 
 impl Palette {
@@ -107,6 +108,7 @@ impl Palette {
                 ink_disabled: colors::INK_DISABLED,
                 border_hairline: colors::BORDER_HAIRLINE,
                 accent_amber: colors::ACCENT_AMBER,
+                accent_cyan: colors::ACCENT_CYAN,
             }
         } else {
             Self {
@@ -118,6 +120,7 @@ impl Palette {
                 ink_disabled: colors::INK_DISABLED_LIGHT,
                 border_hairline: colors::BORDER_HAIRLINE_LIGHT,
                 accent_amber: colors::ACCENT_AMBER_LIGHT,
+                accent_cyan: colors::ACCENT_CYAN_LIGHT,
             }
         }
     }
@@ -155,6 +158,24 @@ pub fn apply(ctx: &egui::Context, dark_mode: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_wires_accent_amber_to_the_correct_dark_light_constant() {
+        assert_eq!(Palette::for_theme(true).accent_amber, colors::ACCENT_AMBER);
+        assert_eq!(
+            Palette::for_theme(false).accent_amber,
+            colors::ACCENT_AMBER_LIGHT
+        );
+    }
+
+    #[test]
+    fn palette_wires_accent_cyan_to_the_correct_dark_light_constant() {
+        assert_eq!(Palette::for_theme(true).accent_cyan, colors::ACCENT_CYAN);
+        assert_eq!(
+            Palette::for_theme(false).accent_cyan,
+            colors::ACCENT_CYAN_LIGHT
+        );
+    }
 
     // Transcription checks against DESIGN.md frontmatter `colors:` -- catches
     // hex-value typos, which is the actual risk in this file (the values

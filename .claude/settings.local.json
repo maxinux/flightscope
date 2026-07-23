@@ -109,7 +109,14 @@
       "Bash(awk '/^## Epic 2:/{flag=1} /^## Epic 3:/{flag=0} flag' _bmad-output/planning-artifacts/epics.md)",
       "Bash(git -C /home/maxinux/Development/Flightscope rev-parse HEAD)",
       "Bash(XDG_CONFIG_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdgconfig2 timeout 8 ./target/release/flightscope)",
-      "Bash(echo \"EXIT_CODE=$?\")"
+      "Bash(echo \"EXIT_CODE=$?\")",
+      "Bash(git -C /home/maxinux/Development/Flightscope diff 13c0a9769f1958b8dc5bff9baecfdd4a1fbd3f53..HEAD)",
+      "Bash(echo \"EXIT: $?\")",
+      "Bash(XDG_CONFIG_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdgconfig3 timeout 8 ./target/release/flightscope)",
+      "Bash(grep -n \": review$\" _bmad-output/implementation-artifacts/sprint-status.yaml)",
+      "Read(//dev/**)",
+      "Bash(awk '/^## Epic 3:/{flag=1} /^## Epic 4:/{flag=0} flag' _bmad-output/planning-artifacts/epics.md)",
+      "Bash(XDG_CONFIG_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdgconfig_3-1 RUST_LOG=info timeout 6 ./target/release/flightscope)"
     ]
   }
 }

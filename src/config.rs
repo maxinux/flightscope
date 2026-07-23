@@ -33,6 +33,19 @@ pub struct ManualLocation {
     pub longitude: f64,
 }
 
+/// Whether the aircraft snapshot's displayed position is the raw last-known
+/// fix (`Off`) or a delay-compensated projection (`Estimated`, FR-9/FR-10).
+/// Lowercase TOML values (`prediction_mode = "estimated"`) -- the more
+/// natural convention for a human hand-editing the file; no existing
+/// precedent in this codebase either way, so this is this story's own
+/// reasonable, documented choice.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PredictionMode {
+    Off,
+    Estimated,
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -40,6 +53,7 @@ pub struct Config {
     pub detection_radius_km: f64,
     pub observer_altitude_m: Option<f64>,
     pub refresh_interval_s: f64,
+    pub prediction_mode: PredictionMode,
 }
 
 impl Default for Config {
@@ -49,6 +63,11 @@ impl Default for Config {
             detection_radius_km: DEFAULT_RADIUS_KM,
             observer_altitude_m: None,
             refresh_interval_s: DEFAULT_REFRESH_INTERVAL_S,
+            // Matches addendum.md's own original proposed schema
+            // (`prediction=true`, i.e. *on* by default) -- FR-11's mere
+            // enumeration order (listing `Off` first in prose) isn't the
+            // same as specifying it as the default.
+            prediction_mode: PredictionMode::Estimated,
         }
     }
 }
@@ -356,5 +375,26 @@ mod tests {
     fn default_config_path_ends_in_flightscope_config_toml() {
         let path = default_config_path();
         assert!(path.ends_with("flightscope/config.toml"));
+    }
+
+    #[test]
+    fn prediction_mode_off_parses() {
+        let f = write_temp_toml("prediction_mode = \"off\"\n");
+        let config = Config::load(f.path()).expect("valid prediction_mode should parse");
+        assert_eq!(config.prediction_mode, PredictionMode::Off);
+    }
+
+    #[test]
+    fn prediction_mode_defaults_to_estimated_when_omitted() {
+        let f = write_temp_toml("detection_radius_km = 25.0\n");
+        let config = Config::load(f.path()).expect("config without prediction_mode should parse");
+        assert_eq!(config.prediction_mode, PredictionMode::Estimated);
+    }
+
+    #[test]
+    fn invalid_prediction_mode_is_a_parse_error() {
+        let f = write_temp_toml("prediction_mode = \"banana\"\n");
+        let err = Config::load(f.path()).expect_err("invalid prediction_mode should error");
+        assert!(matches!(err, ConfigError::Parse(_)));
     }
 }

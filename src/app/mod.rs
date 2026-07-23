@@ -11,7 +11,8 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::domain::NormalizedAircraft;
+use crate::config::PredictionMode;
+use crate::domain::{self, NormalizedAircraft, Prediction};
 use crate::ports::{AircraftProvider, LocationError, LocationSource};
 
 // Re-exported so `ui/` can depend on `app/`'s public API instead of
@@ -75,13 +76,24 @@ pub fn resolve_location(
     Err(LocationResolutionError { attempts })
 }
 
+/// A fetched aircraft paired with its (optional) delay-compensated position
+/// projection -- the "joined" shape AD-4 describes. Defined in `app/` (not
+/// `domain/`) since it's specifically the *published-snapshot* shape `app/`
+/// owns, the same reasoning `ObserverLocationState` already lives in `app/`
+/// rather than `domain/` or `ports/`.
+#[derive(Debug, Clone)]
+pub struct AircraftWithPrediction {
+    pub aircraft: NormalizedAircraft,
+    pub prediction: Option<Prediction>,
+}
+
 /// Holds the latest fetched aircraft snapshot behind shared state, and owns
 /// the background tokio-driven polling loop that keeps it fresh -- the
 /// concrete form of AD-5's "the app layer hands the UI a snapshot (channel
 /// or shared state), not a future." Story 1.4 is the first `ui/` consumer,
 /// via `snapshot_handle()`.
 pub struct AircraftStateManager {
-    snapshot: Arc<Mutex<Vec<NormalizedAircraft>>>,
+    snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
 }
 
 impl AircraftStateManager {
@@ -96,7 +108,7 @@ impl AircraftStateManager {
     /// on the poison error) -- once `ui/` calls this from the render loop
     /// (Story 1.4), a poisoned mutex must not crash the whole app; it just
     /// means the last-known data is returned instead.
-    pub fn snapshot(&self) -> Vec<NormalizedAircraft> {
+    pub fn snapshot(&self) -> Vec<AircraftWithPrediction> {
         self.snapshot
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -107,7 +119,7 @@ impl AircraftStateManager {
     /// `ui/` without needing `AircraftStateManager` itself to be `Clone` or
     /// wrapped in an outer `Arc<Mutex<...>>` (which would be redundant
     /// double-locking).
-    pub fn snapshot_handle(&self) -> Arc<Mutex<Vec<NormalizedAircraft>>> {
+    pub fn snapshot_handle(&self) -> Arc<Mutex<Vec<AircraftWithPrediction>>> {
         Arc::clone(&self.snapshot)
     }
 
@@ -118,6 +130,15 @@ impl AircraftStateManager {
     /// fallback/failover chain like `resolve_location`'s `Vec<Box<dyn
     /// LocationSource>>` -- a `ProviderError` is logged and the loop simply
     /// ticks again, never panicking or tearing down the thread.
+    ///
+    /// `prediction_mode` gates `domain::predict` (AD-4's "join... when
+    /// building the UI snapshot"): computed once per successful fetch, at
+    /// the same cadence normalization already runs at -- never per render
+    /// frame, which is what satisfies NFR7 by construction rather than a
+    /// runtime timing check. Each `AircraftWithPrediction` is built directly
+    /// from the same `NormalizedAircraft` its `Prediction` was computed
+    /// from, in one pass, so pairing is correct by construction -- no
+    /// separate ICAO-Hex-keyed lookup step is needed.
     pub fn start_polling<P>(
         &self,
         provider: P,
@@ -125,6 +146,7 @@ impl AircraftStateManager {
         longitude: f64,
         radius_km: f64,
         refresh_interval_s: f64,
+        prediction_mode: PredictionMode,
     ) where
         P: AircraftProvider + Send + 'static,
     {
@@ -142,9 +164,23 @@ impl AircraftStateManager {
                     match provider.fetch(latitude, longitude, radius_km).await {
                         Ok(aircraft) => {
                             let count = aircraft.len();
+                            let with_predictions: Vec<AircraftWithPrediction> = aircraft
+                                .into_iter()
+                                .map(|aircraft| {
+                                    let prediction = match prediction_mode {
+                                        PredictionMode::Estimated => domain::predict(&aircraft),
+                                        PredictionMode::Off => None,
+                                    };
+                                    AircraftWithPrediction {
+                                        aircraft,
+                                        prediction,
+                                    }
+                                })
+                                .collect();
                             *snapshot
                                 .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) = aircraft;
+                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                with_predictions;
                             log::info!("Fetched {count} aircraft from {}", provider.name());
                         }
                         Err(err) => {
@@ -357,13 +393,13 @@ mod tests {
             calls: Arc::new(AtomicUsize::new(0)),
             result: || Ok(vec![sample_aircraft()]),
         };
-        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05);
+        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Off);
 
         assert!(
             wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
             "snapshot should be populated after at least one successful fetch"
         );
-        assert_eq!(manager.snapshot()[0].icao_hex, "abc123");
+        assert_eq!(manager.snapshot()[0].aircraft.icao_hex, "abc123");
     }
 
     #[test]
@@ -374,7 +410,7 @@ mod tests {
             calls: Arc::clone(&calls),
             result: || Err(ProviderError::Unavailable),
         };
-        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05);
+        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Off);
 
         assert!(
             wait_until(
@@ -386,5 +422,44 @@ mod tests {
         // Still empty -- a failed fetch must not corrupt/replace the
         // snapshot with garbage, and the polling loop must not have panicked.
         assert!(manager.snapshot().is_empty());
+    }
+
+    fn sample_aircraft_with_speed_and_heading() -> NormalizedAircraft {
+        let mut aircraft = sample_aircraft();
+        aircraft.ground_speed_kt = Some(300.0);
+        aircraft.heading_deg = Some(180.0);
+        aircraft
+    }
+
+    #[test]
+    fn prediction_estimated_mode_attaches_a_prediction_when_speed_and_heading_present() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Ok(vec![sample_aircraft_with_speed_and_heading()]),
+        };
+        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Estimated);
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "snapshot should be populated after at least one successful fetch"
+        );
+        assert!(manager.snapshot()[0].prediction.is_some());
+    }
+
+    #[test]
+    fn prediction_off_mode_never_attaches_a_prediction() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Ok(vec![sample_aircraft_with_speed_and_heading()]),
+        };
+        manager.start_polling(provider, 0.0, 0.0, 50.0, 0.05, PredictionMode::Off);
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "snapshot should be populated after at least one successful fetch"
+        );
+        assert!(manager.snapshot()[0].prediction.is_none());
     }
 }

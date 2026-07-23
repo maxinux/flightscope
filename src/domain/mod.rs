@@ -1,11 +1,18 @@
-//! Pure domain logic: `NormalizedAircraft`, `PredictionEngine`, `VisibilityScore`.
+//! Pure domain logic: `NormalizedAircraft`, `Prediction`, `VisibilityScore`.
 //!
 //! Zero I/O, zero knowledge of any specific provider, UI toolkit, or storage engine
 //! (architecture AD-1). `NormalizedAircraft` is populated starting in Story 1.3
 //! (the epics.md AC for that story explicitly says it normalizes provider
 //! responses into `NormalizedAircraft` -- this comment previously and
 //! incorrectly attributed it to Story 1.4, which only adds `VisibilityScore`).
-//! `PredictionEngine` is Story 3.1's job.
+//!
+//! `predict` (Story 3.1) is a free function, not a `PredictionEngine::predict`
+//! associated function -- the architecture spine's prose names both
+//! `PredictionEngine` and `VisibilityScore` as if they were types, but every
+//! domain computation actually shipped so far (`distance_km`, `bearing_deg`,
+//! `elevation_deg`, `eta_overhead_minutes`, `visibility_score`) is a free
+//! function, unflagged as a deviation across three prior code reviews.
+//! `predict` continues that same established convention.
 //!
 //! `domain/` must never depend on `ports/` -- `ports/mod.rs` already depends
 //! on `NormalizedAircraft` (Story 1.3), so the dependency arrow points
@@ -83,9 +90,15 @@ pub fn bearing_deg(observer_lat: f64, observer_lon: f64, point_lat: f64, point_l
 /// style -- no dedicated bearing-indicator DESIGN.md component exists).
 pub fn compass_abbreviation(bearing_deg: f64) -> &'static str {
     const DIRECTIONS: [&str; 8] = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"];
+    DIRECTIONS[compass_index(bearing_deg)]
+}
+
+/// Nearest 8-point compass index (`0` = N, `1` = NE, ... `7` = NW) for a
+/// bearing -- shared by `compass_abbreviation` and `compass_direction_name`
+/// so the two labelings can't drift out of sync.
+fn compass_index(bearing_deg: f64) -> usize {
     let normalized = bearing_deg.rem_euclid(360.0);
-    let index = ((normalized + 22.5) / 45.0) as usize % 8;
-    DIRECTIONS[index]
+    ((normalized + 22.5) / 45.0) as usize % 8
 }
 
 /// Maps a bearing to its full-word 8-point compass name (e.g. `"Northwest"`),
@@ -104,9 +117,7 @@ pub fn compass_direction_name(bearing_deg: f64) -> &'static str {
         "West",
         "Northwest",
     ];
-    let normalized = bearing_deg.rem_euclid(360.0);
-    let index = ((normalized + 22.5) / 45.0) as usize % 8;
-    DIRECTIONS[index]
+    DIRECTIONS[compass_index(bearing_deg)]
 }
 
 /// The vertical look-angle from the observer to an aircraft, in degrees
@@ -130,11 +141,134 @@ pub fn elevation_deg(
     let aircraft_altitude_ft = aircraft_altitude_ft?;
     let observer_altitude_m = observer_altitude_m.unwrap_or(0.0);
 
+    // TOML v1.0 allows `nan`/`inf` as valid float literals, so a malformed
+    // `observer_altitude_m` in the user's config file can reach here as a
+    // real NaN/infinity, not just a theoretical concern.
+    if !aircraft_altitude_ft.is_finite()
+        || !observer_altitude_m.is_finite()
+        || !distance_km.is_finite()
+    {
+        return None;
+    }
+
     let aircraft_altitude_m = aircraft_altitude_ft * 0.3048;
     let vertical_diff_m = aircraft_altitude_m - observer_altitude_m;
     let horizontal_distance_m = distance_km * 1000.0;
 
     Some(vertical_diff_m.atan2(horizontal_distance_m).to_degrees())
+}
+
+/// How much to trust a `Prediction`'s projected position, per FR-10's exact
+/// thresholds (based on how stale the fix it was projected from is).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PredictionConfidence {
+    High,
+    Medium,
+    Low,
+}
+
+/// An estimated *current* position for an aircraft whose last fix has gone
+/// stale, projected from its last known speed, heading, and timestamp
+/// (FR-9). The architecture spine's own AD-4 prose describes a richer
+/// eventual shape (predicted position, bearing, elevation, ETA, confidence)
+/// -- this story's `Prediction` deliberately carries only position and
+/// confidence; see `predict`'s own doc comment for why bearing/elevation/ETA
+/// aren't included yet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Prediction {
+    pub predicted_latitude: f64,
+    pub predicted_longitude: f64,
+    pub confidence: PredictionConfidence,
+}
+
+/// Projects an aircraft's estimated *current* position from its last known
+/// ground speed, heading, and fix timestamp (FR-9, addendum.md's own
+/// "Future Position = speed × delay, projected along heading").
+///
+/// `None` if `ground_speed_kt` or `heading_deg` is missing -- no projection
+/// is possible without both. Unlike `eta_overhead_minutes`, a ground speed
+/// of exactly `0.0` is **valid**, not a `None` case: a stationary/parked
+/// aircraft has a perfectly well-defined predicted position (its own
+/// unchanged one); only a *negative* speed is nonsensical.
+///
+/// Deliberately does **not** take observer coordinates, unlike
+/// `bearing_deg`/`elevation_deg`/`eta_overhead_minutes` -- those are all
+/// observer-relative values this function's own `Prediction` doesn't carry
+/// (see `Prediction`'s doc comment). Callers that need Direction Assistance
+/// to reflect the predicted position get that by substituting
+/// `predicted_latitude`/`predicted_longitude` into their own existing
+/// `bearing_deg`/`distance_km` calls, not from anything computed here.
+pub fn predict(aircraft: &NormalizedAircraft) -> Option<Prediction> {
+    let ground_speed_kt = aircraft.ground_speed_kt?;
+    let heading_deg = aircraft.heading_deg?;
+    if !ground_speed_kt.is_finite()
+        || !heading_deg.is_finite()
+        || !aircraft.latitude.is_finite()
+        || !aircraft.longitude.is_finite()
+        || ground_speed_kt < 0.0
+    {
+        return None;
+    }
+
+    let data_age_s = data_age_seconds(aircraft);
+    // 1 knot = 1.852 km/h (same conversion factor `eta_overhead_minutes`
+    // already uses); data_age_s / 3600.0 converts elapsed seconds to hours
+    // so `speed (km/h) * delay (h) = distance traveled (km)`.
+    let distance_traveled_km = ground_speed_kt * 1.852 * (data_age_s / 3600.0);
+
+    let (predicted_latitude, predicted_longitude) = project_position(
+        aircraft.latitude,
+        aircraft.longitude,
+        heading_deg,
+        distance_traveled_km,
+    );
+
+    Some(Prediction {
+        predicted_latitude,
+        predicted_longitude,
+        confidence: prediction_confidence(data_age_s),
+    })
+}
+
+/// The great-circle "destination point given distance and bearing" formula
+/// -- the natural counterpart to `distance_km`/`bearing_deg`'s own
+/// hand-rolled haversine/initial-bearing formulas, using the same
+/// `EARTH_RADIUS_KM` constant.
+fn project_position(lat_deg: f64, lon_deg: f64, bearing_deg: f64, distance_km: f64) -> (f64, f64) {
+    let lat1 = lat_deg.to_radians();
+    let lon1 = lon_deg.to_radians();
+    let bearing = bearing_deg.to_radians();
+    let angular_distance = distance_km / EARTH_RADIUS_KM;
+
+    // Floating-point rounding can push this fractionally out of `asin`'s
+    // valid domain -- the exact same guard `distance_km` already applies
+    // before its own `.asin()` call, for the identical reason.
+    let sin_lat2 = (lat1.sin() * angular_distance.cos()
+        + lat1.cos() * angular_distance.sin() * bearing.cos())
+    .clamp(-1.0, 1.0);
+    let lat2 = sin_lat2.asin();
+    let lon2 = lon1
+        + (bearing.sin() * angular_distance.sin() * lat1.cos())
+            .atan2(angular_distance.cos() - lat1.sin() * lat2.sin());
+
+    // Normalize to the canonical [-180, 180] range -- `distance_km`/
+    // `bearing_deg` are exactly invariant to this (both consume longitude
+    // only through periodic sin/cos), but `Prediction.predicted_longitude`
+    // is a public field a future consumer could read directly.
+    let lon2_deg = (lon2.to_degrees() + 180.0).rem_euclid(360.0) - 180.0;
+
+    (lat2.to_degrees(), lon2_deg)
+}
+
+/// FR-10's exact Prediction Confidence thresholds.
+fn prediction_confidence(data_age_seconds: f64) -> PredictionConfidence {
+    if data_age_seconds < 60.0 {
+        PredictionConfidence::High
+    } else if data_age_seconds <= 180.0 {
+        PredictionConfidence::Medium
+    } else {
+        PredictionConfidence::Low
+    }
 }
 
 /// Formats an origin/destination pair as `"{origin} → {destination}"`, or
@@ -432,6 +566,25 @@ mod tests {
     }
 
     #[test]
+    fn elevation_deg_equal_vertical_and_horizontal_distance_is_exactly_45_degrees() {
+        // An independently-verifiable reference point (not derived from
+        // re-running the formula under test): when the vertical rise equals
+        // the horizontal distance, the elevation angle is exactly 45
+        // degrees by definition, regardless of the ft->m conversion factor
+        // used to get there.
+        let vertical_diff_m = 500.0;
+        let horizontal_distance_km = vertical_diff_m / 1000.0;
+        let aircraft_altitude_ft = vertical_diff_m / 0.3048;
+        let elevation = elevation_deg(
+            Some(0.0),
+            Some(aircraft_altitude_ft),
+            horizontal_distance_km,
+        )
+        .expect("should compute");
+        assert!((elevation - 45.0).abs() < 0.001, "got {elevation}");
+    }
+
+    #[test]
     fn elevation_deg_aircraft_below_observer_is_negative() {
         // Observer at 2000m, aircraft at ~500m, 5km away horizontally.
         let elevation =
@@ -462,6 +615,13 @@ mod tests {
         let with_none = elevation_deg(None, Some(3280.8), 10.0).expect("should compute");
         let with_zero = elevation_deg(Some(0.0), Some(3280.8), 10.0).expect("should compute");
         assert_eq!(with_none, with_zero);
+    }
+
+    #[test]
+    fn elevation_deg_nan_observer_altitude_is_none() {
+        // Reachable via a malformed `observer_altitude_m = nan` in the
+        // user's config.toml -- TOML v1.0 allows `nan`/`inf` float literals.
+        assert!(elevation_deg(Some(f64::NAN), Some(1000.0), 10.0).is_none());
     }
 
     #[test]
@@ -649,5 +809,114 @@ mod tests {
         let ten_seconds_in_the_future = Utc::now() + chrono::Duration::seconds(10);
         let aircraft = sample_aircraft(0.0, 0.0, None, None, ten_seconds_in_the_future);
         assert_eq!(data_age_seconds(&aircraft), 0.0);
+    }
+
+    #[test]
+    fn predict_stationary_aircraft_predicts_to_its_own_position() {
+        let stale_timestamp = Utc::now() - chrono::Duration::seconds(120);
+        let mut aircraft = sample_aircraft(10.0, 20.0, Some(5_000.0), Some(45.0), stale_timestamp);
+        aircraft.ground_speed_kt = Some(0.0);
+
+        let prediction = predict(&aircraft).expect("stationary aircraft still predicts");
+        assert!((prediction.predicted_latitude - 10.0).abs() < 1e-9);
+        assert!((prediction.predicted_longitude - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn predict_known_heading_speed_and_age_matches_expected_bearing_and_distance() {
+        let an_hour_ago = Utc::now() - chrono::Duration::seconds(3600);
+        let mut aircraft = sample_aircraft(0.0, 0.0, Some(35_000.0), Some(90.0), an_hour_ago);
+        aircraft.ground_speed_kt = Some(300.0); // knots -- matches this codebase's existing speed-test convention (e.g. eta_overhead_minutes)
+
+        let prediction = predict(&aircraft).expect("should predict");
+
+        // Uses the aircraft's *actual* age at the moment of this check (a few
+        // ms later than predict()'s own internal read) rather than a
+        // hardcoded 3600.0, matching how `eta_overhead_minutes`'s own tests
+        // derive their expected value from the real functions. At 300kt
+        // (~0.154 km/s of drift per elapsed second), a 1.0km tolerance
+        // gives ~6.5s of scheduling headroom between the two `Utc::now()`
+        // reads before this could fail for reasons unrelated to correctness.
+        let actual_age_s = data_age_seconds(&aircraft);
+        let expected_distance_km = 300.0 * 1.852 * (actual_age_s / 3600.0);
+        let actual_distance_km = distance_km(
+            0.0,
+            0.0,
+            prediction.predicted_latitude,
+            prediction.predicted_longitude,
+        );
+        assert!(
+            (actual_distance_km - expected_distance_km).abs() < 1.0,
+            "got {actual_distance_km}, expected {expected_distance_km}"
+        );
+
+        let actual_bearing = bearing_deg(
+            0.0,
+            0.0,
+            prediction.predicted_latitude,
+            prediction.predicted_longitude,
+        );
+        assert!((actual_bearing - 90.0).abs() < 0.5, "got {actual_bearing}");
+    }
+
+    #[test]
+    fn predict_missing_ground_speed_is_none() {
+        let now = Utc::now();
+        let aircraft = sample_aircraft(1.0, 0.0, Some(10_000.0), Some(180.0), now);
+        assert!(predict(&aircraft).is_none());
+    }
+
+    #[test]
+    fn predict_missing_heading_is_none() {
+        let now = Utc::now();
+        let mut aircraft = sample_aircraft(1.0, 0.0, Some(10_000.0), None, now);
+        aircraft.ground_speed_kt = Some(300.0);
+        assert!(predict(&aircraft).is_none());
+    }
+
+    #[test]
+    fn predict_negative_ground_speed_is_none() {
+        let now = Utc::now();
+        let mut aircraft = sample_aircraft(1.0, 0.0, Some(10_000.0), Some(180.0), now);
+        aircraft.ground_speed_kt = Some(-5.0);
+        assert!(predict(&aircraft).is_none());
+    }
+
+    #[test]
+    fn predict_confidence_is_high_just_under_sixty_seconds() {
+        let just_under_sixty = Utc::now() - chrono::Duration::seconds(55);
+        let mut aircraft = sample_aircraft(0.0, 0.0, Some(10_000.0), Some(0.0), just_under_sixty);
+        aircraft.ground_speed_kt = Some(100.0);
+        let prediction = predict(&aircraft).expect("should predict");
+        assert_eq!(prediction.confidence, PredictionConfidence::High);
+    }
+
+    #[test]
+    fn predict_confidence_is_medium_at_sixty_seconds() {
+        let sixty_seconds_ago = Utc::now() - chrono::Duration::seconds(60);
+        let mut aircraft = sample_aircraft(0.0, 0.0, Some(10_000.0), Some(0.0), sixty_seconds_ago);
+        aircraft.ground_speed_kt = Some(100.0);
+        let prediction = predict(&aircraft).expect("should predict");
+        assert_eq!(prediction.confidence, PredictionConfidence::Medium);
+    }
+
+    #[test]
+    fn predict_confidence_is_medium_at_one_hundred_eighty_seconds() {
+        let one_eighty_seconds_ago = Utc::now() - chrono::Duration::seconds(180);
+        let mut aircraft =
+            sample_aircraft(0.0, 0.0, Some(10_000.0), Some(0.0), one_eighty_seconds_ago);
+        aircraft.ground_speed_kt = Some(100.0);
+        let prediction = predict(&aircraft).expect("should predict");
+        assert_eq!(prediction.confidence, PredictionConfidence::Medium);
+    }
+
+    #[test]
+    fn predict_confidence_is_low_just_over_one_hundred_eighty_seconds() {
+        let just_over_one_eighty = Utc::now() - chrono::Duration::seconds(181);
+        let mut aircraft =
+            sample_aircraft(0.0, 0.0, Some(10_000.0), Some(0.0), just_over_one_eighty);
+        aircraft.ground_speed_kt = Some(100.0);
+        let prediction = predict(&aircraft).expect("should predict");
+        assert_eq!(prediction.confidence, PredictionConfidence::Low);
     }
 }

@@ -98,6 +98,7 @@ fn resolve_and_start_polling(
                 location.longitude,
                 config.detection_radius_km,
                 config.refresh_interval_s,
+                config.prediction_mode,
             );
 
             ObserverLocationState::Resolved(location)
