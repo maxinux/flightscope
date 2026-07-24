@@ -12,6 +12,7 @@ use eframe::egui;
 
 // Depends on `app/`'s public API, not `ports::Location` directly (AD-1).
 use crate::app::{AircraftWithPrediction, ObserverLocationState};
+use crate::config::Units;
 use crate::domain::{self, NormalizedAircraft};
 
 use super::confidence_badge;
@@ -126,6 +127,7 @@ pub fn render(
     detection_radius_km: f64,
     selected_icao_hex: Option<&str>,
     dimmed: bool,
+    units: Units,
 ) -> Option<String> {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -202,7 +204,7 @@ pub fn render(
         }
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
-            render_row(ui, &palette, entry, dimmed);
+            render_row(ui, &palette, entry, dimmed, units);
         });
     }
 
@@ -336,7 +338,34 @@ fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::Color32 {
     }
 }
 
-fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraft, dimmed: bool) {
+/// Formats an altitude in feet per the Imperial/Metric units toggle (Epic
+/// 4, FR22) -- altitude is stored internally in feet
+/// (`NormalizedAircraft.altitude_ft`), so Imperial uses it as-is and Metric
+/// converts via `domain::ft_to_m`.
+fn format_altitude(altitude_ft: f64, units: Units) -> String {
+    match units {
+        Units::Imperial => format!("{altitude_ft:.0} ft"),
+        Units::Metric => format!("{:.0} m", domain::ft_to_m(altitude_ft)),
+    }
+}
+
+/// Formats a distance in km per the Imperial/Metric units toggle -- distance
+/// is stored/computed internally in km throughout this codebase, so Metric
+/// uses it as-is and Imperial converts via `domain::km_to_mi`.
+fn format_distance(distance_km: f64, units: Units) -> String {
+    match units {
+        Units::Imperial => format!("{:.1} mi", domain::km_to_mi(distance_km)),
+        Units::Metric => format!("{distance_km:.1} km"),
+    }
+}
+
+fn render_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    entry: &RankedAircraft,
+    dimmed: bool,
+    units: Units,
+) {
     let callsign_color = dimmed_ink_color(dimmed, palette);
     egui::Frame::new()
         .fill(palette.surface_raised)
@@ -374,8 +403,8 @@ fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraf
                 let altitude_text = entry
                     .aircraft
                     .altitude_ft
-                    .map(|ft| format!("{ft:.0} ft"))
-                    .unwrap_or_else(|| "— ft".to_string());
+                    .map(|ft| format_altitude(ft, units))
+                    .unwrap_or_else(|| "—".to_string());
                 ui.label(
                     egui::RichText::new(altitude_text)
                         .font(theme::font_id_ui())
@@ -384,7 +413,7 @@ fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraf
 
                 ui.add_space(theme::spacing::S4);
                 ui.label(
-                    egui::RichText::new(format!("{:.1} km", entry.distance_km))
+                    egui::RichText::new(format_distance(entry.distance_km, units))
                         .font(theme::font_id_ui())
                         .color(palette.ink_secondary),
                 );
@@ -469,6 +498,18 @@ mod tests {
         assert_eq!(dimmed_ink_color(false, &palette), palette.ink_primary);
         assert_eq!(dimmed_ink_color(true, &palette), palette.ink_secondary);
         assert_ne!(dimmed_ink_color(true, &palette), palette.ink_primary);
+    }
+
+    #[test]
+    fn format_altitude_switches_unit_and_conversion_with_the_toggle() {
+        assert_eq!(format_altitude(10_000.0, Units::Imperial), "10000 ft");
+        assert_eq!(format_altitude(10_000.0, Units::Metric), "3048 m");
+    }
+
+    #[test]
+    fn format_distance_switches_unit_and_conversion_with_the_toggle() {
+        assert_eq!(format_distance(10.0, Units::Metric), "10.0 km");
+        assert_eq!(format_distance(10.0, Units::Imperial), "6.2 mi");
     }
 
     #[test]
@@ -681,7 +722,17 @@ mod tests {
             for (snapshot, state) in cases.clone() {
                 egui::__run_test_ui(|ui| {
                     let ctx = ui.ctx().clone();
-                    render(ui, &ctx, dark_mode, &snapshot, &state, 50.0, None, false);
+                    render(
+                        ui,
+                        &ctx,
+                        dark_mode,
+                        &snapshot,
+                        &state,
+                        50.0,
+                        None,
+                        false,
+                        Units::Imperial,
+                    );
                 });
             }
         }
@@ -700,7 +751,17 @@ mod tests {
 
         egui::__run_test_ui(|ui| {
             let ctx = ui.ctx().clone();
-            render(ui, &ctx, true, &snapshot, &resolved, 50.0, None, true);
+            render(
+                ui,
+                &ctx,
+                true,
+                &snapshot,
+                &resolved,
+                50.0,
+                None,
+                true,
+                Units::Imperial,
+            );
         });
     }
 
@@ -734,6 +795,7 @@ mod tests {
                 50.0,
                 None,
                 false,
+                Units::Imperial,
             );
         });
 
@@ -757,6 +819,7 @@ mod tests {
                 50.0,
                 None,
                 false,
+                Units::Imperial,
             );
         });
 
@@ -781,6 +844,7 @@ mod tests {
                 50.0,
                 None,
                 false,
+                Units::Imperial,
             );
         });
         clicked_hex

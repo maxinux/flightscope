@@ -451,6 +451,24 @@ pub fn data_age_seconds(aircraft: &NormalizedAircraft) -> f64 {
         .max(0.0)
 }
 
+/// Converts kilometers to statute miles (Epic 4, Story 4.1's Imperial units
+/// display) -- 1 km = 0.621371 mi, the standard conversion factor. Distance
+/// is stored/computed internally in km throughout this codebase
+/// (`distance_km` fields), so Imperial display is the one direction that
+/// needs converting; Metric display uses the internal km value as-is.
+pub fn km_to_mi(km: f64) -> f64 {
+    km * 0.621371
+}
+
+/// Converts feet to meters (Epic 4, Story 4.1's Metric units display) -- 1
+/// ft = 0.3048 m exactly (the international foot definition). Altitude is
+/// stored internally in feet (`NormalizedAircraft.altitude_ft`), so Metric
+/// display is the one direction that needs converting; Imperial display
+/// uses the internal feet value as-is.
+pub fn ft_to_m(ft: f64) -> f64 {
+    ft * 0.3048
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,5 +936,19 @@ mod tests {
         aircraft.ground_speed_kt = Some(100.0);
         let prediction = predict(&aircraft).expect("should predict");
         assert_eq!(prediction.confidence, PredictionConfidence::Low);
+    }
+
+    #[test]
+    fn km_to_mi_converts_known_values() {
+        assert!((km_to_mi(1.0) - 0.621371).abs() < 1e-9);
+        assert!((km_to_mi(0.0) - 0.0).abs() < 1e-9);
+        assert!((km_to_mi(100.0) - 62.1371).abs() < 1e-9);
+    }
+
+    #[test]
+    fn ft_to_m_converts_known_values() {
+        assert!((ft_to_m(1.0) - 0.3048).abs() < 1e-9);
+        assert!((ft_to_m(0.0) - 0.0).abs() < 1e-9);
+        assert!((ft_to_m(10_000.0) - 3048.0).abs() < 1e-9);
     }
 }

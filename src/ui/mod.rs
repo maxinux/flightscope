@@ -4,14 +4,15 @@
 //! point the UI toolkit calls into, so it lives here in `ui` rather than in
 //! `app` (which is reserved for the Aircraft State Manager, architecture
 //! AD-2). Story 1.1 scope was empty shell + theme only; Story 1.4 wires the
-//! real Main List. The theme toggle is still a hardcoded stand-in for the
-//! Settings control that lands in Epic 4 Story 4.1.
+//! real Main List. Story 4.1 replaces the Story-1.1-era hardcoded theme
+//! toggle with the real Settings surface (FR22).
 
 mod compass;
 mod confidence_badge;
 mod detail;
 mod direction_callout;
 mod main_list;
+mod settings;
 mod theme;
 
 use std::sync::{Arc, Mutex};
@@ -24,7 +25,11 @@ use eframe::egui;
 // adapters/ or ports/"). `AircraftWithPrediction` is `app/`-owned (Story
 // 3.1) for the same reason `ObserverLocationState` already is -- it's the
 // published-snapshot shape, not a domain/ports type.
-use crate::app::{AircraftWithPrediction, DataSourceStatus, Location, ObserverLocationState};
+use crate::app::{
+    AircraftStateManager, AircraftWithPrediction, DataSourceStatus, LivePollParams, Location,
+    ObserverLocationState,
+};
+use crate::config::Config;
 
 /// How often the UI polls the shared aircraft/location state for changes.
 /// eframe's default reactive repaint mode only repaints on OS/input events,
@@ -59,11 +64,32 @@ struct LastKnownSelection {
 }
 
 pub struct FlightScopeApp {
-    dark_mode: bool,
+    /// The full current settings surface (Story 4.1) -- replaces the
+    /// previous separate `dark_mode`/`detection_radius_km` fields, since
+    /// Settings now edits `refresh_interval_s`/`units`/`provider`/
+    /// `prediction_mode`/location too and every one of them needs the same
+    /// "read for rendering, write through `app/`'s commit path" treatment.
+    /// This is `ui/`'s own read-side mirror of the value `app/` owns --
+    /// every mutation still flows through `manager.apply_settings_change`/
+    /// `persist_config` (AD-7), never assigned to directly except in
+    /// response to a confirmed `settings::render` commit.
+    config: Config,
+    /// Handle for calling `app/`'s Settings-commit API
+    /// (`apply_settings_change`/`persist_config`) -- `Arc`-wrapped since
+    /// `main.rs` also moves a clone into the background polling thread
+    /// (Story 4.1).
+    manager: Arc<AircraftStateManager>,
+    /// Where `persist_config` writes `config` back to (Story 4.1, AD-7).
+    config_path: std::path::PathBuf,
     aircraft_snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
     observer_location: Arc<Mutex<ObserverLocationState>>,
     data_source_status: Arc<Mutex<DataSourceStatus>>,
-    detection_radius_km: f64,
+    /// Whether the Settings panel is open. Ephemeral UI-local state (AD-2's
+    /// "expanded panels" exemption, same as `selected_icao_hex`) -- toggled
+    /// by the persistent header entry point (EXPERIENCE.md IA), not a
+    /// `View` variant (Settings is a utility surface, not a peer of Main
+    /// List/Compass View).
+    settings_open: bool,
     /// The aircraft currently shown in the Detail panel, if any. Ephemeral
     /// UI-local state (architecture AD-2's own "expanded panels" exemption)
     /// -- not `app/`-owned. If the selected aircraft disappears entirely
@@ -89,11 +115,13 @@ pub struct FlightScopeApp {
 impl Default for FlightScopeApp {
     fn default() -> Self {
         Self {
-            dark_mode: true, // dark is the DESIGN.md default
+            config: Config::default(), // dark_mode: true matches the DESIGN.md default
+            manager: Arc::new(AircraftStateManager::new()),
+            config_path: std::path::PathBuf::new(),
             aircraft_snapshot: Arc::new(Mutex::new(Vec::new())),
             observer_location: Arc::new(Mutex::new(ObserverLocationState::Pending)),
             data_source_status: Arc::new(Mutex::new(DataSourceStatus::Offline)),
-            detection_radius_km: 50.0,
+            settings_open: false,
             selected_icao_hex: None,
             last_known_selected: None,
             current_view: View::MainList,
@@ -102,21 +130,25 @@ impl Default for FlightScopeApp {
 }
 
 impl FlightScopeApp {
+    #[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling)
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         aircraft_snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
         observer_location: Arc<Mutex<ObserverLocationState>>,
         data_source_status: Arc<Mutex<DataSourceStatus>>,
-        detection_radius_km: f64,
+        manager: Arc<AircraftStateManager>,
+        config: Config,
+        config_path: std::path::PathBuf,
     ) -> Self {
-        let dark_mode = true; // dark is the DESIGN.md default
-        theme::apply(&cc.egui_ctx, dark_mode);
+        theme::apply(&cc.egui_ctx, config.dark_mode);
         Self {
-            dark_mode,
+            config,
+            manager,
+            config_path,
             aircraft_snapshot,
             observer_location,
             data_source_status,
-            detection_radius_km,
+            settings_open: false,
             selected_icao_hex: None,
             last_known_selected: None,
             current_view: View::MainList,
@@ -131,7 +163,7 @@ impl eframe::App for FlightScopeApp {
         // reactive mode.
         ui.ctx().request_repaint_after(STATE_POLL_INTERVAL);
 
-        let top_panel_palette = theme::Palette::for_theme(self.dark_mode);
+        let top_panel_palette = theme::Palette::for_theme(self.config.dark_mode);
         egui::Panel::top("top_panel").show_inside(ui, |ui| {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.heading("FlightScope");
@@ -140,18 +172,15 @@ impl eframe::App for FlightScopeApp {
                     self.current_view = view;
                 }
                 ui.add_space(theme::spacing::S4);
-                // Story 1.1 hardcoded stand-in for the Epic 4 Settings theme control --
-                // exercises the theme::apply dark/light capability, not a polished UI.
+                // Persistent header entry point (EXPERIENCE.md IA: "Settings
+                // | Persistent entry point (header icon)") -- retires Story
+                // 1.1's hardcoded Light/Dark toggle button; theme is now a
+                // real Settings row (Task 3/8).
                 if ui
-                    .button(if self.dark_mode {
-                        "Light mode"
-                    } else {
-                        "Dark mode"
-                    })
+                    .button(egui::RichText::new("⚙ Settings").font(theme::font_id_ui()))
                     .clicked()
                 {
-                    self.dark_mode = !self.dark_mode;
-                    theme::apply(ui.ctx(), self.dark_mode);
+                    self.settings_open = !self.settings_open;
                 }
             });
         });
@@ -196,6 +225,59 @@ impl eframe::App for FlightScopeApp {
 
         status_banner(ui, &top_panel_palette, data_source_status);
 
+        // Settings panel (Story 4.1) -- added before the Detail panel and
+        // central panel for the same "panels claim screen space in the
+        // order they're added" reasoning `detail::render`'s own doc comment
+        // already documents.
+        if self.settings_open {
+            let (resolved_lat, resolved_lon, resolved_alt_m) = observer_resolved
+                .map(|observer| (observer.latitude, observer.longitude, observer.altitude_m))
+                .unwrap_or((0.0, 0.0, None));
+            let (close_clicked, updated_config) = settings::render(
+                ui,
+                self.config.dark_mode,
+                &self.config,
+                resolved_lat,
+                resolved_lon,
+                resolved_alt_m,
+            );
+            if close_clicked {
+                self.settings_open = false;
+            }
+            if let Some(new_config) = updated_config {
+                // Applies immediately (this frame's `top_panel_palette` was
+                // already computed with the old value, so the header itself
+                // catches up next frame -- a one-frame lag, not a
+                // correctness issue).
+                theme::apply(ui.ctx(), new_config.dark_mode);
+                // `app/` remains sole writer (AD-2/AD-7): persist the full
+                // config, then push the polling-relevant subset through the
+                // live-reload path -- never mutate `self.config` before
+                // routing through `manager`.
+                self.manager.persist_config(&new_config, &self.config_path);
+                let effective_lat = new_config
+                    .location
+                    .as_ref()
+                    .map(|loc| loc.latitude)
+                    .unwrap_or(resolved_lat);
+                let effective_lon = new_config
+                    .location
+                    .as_ref()
+                    .map(|loc| loc.longitude)
+                    .unwrap_or(resolved_lon);
+                let effective_alt_m = new_config.observer_altitude_m.or(resolved_alt_m);
+                self.manager.apply_settings_change(LivePollParams {
+                    latitude: effective_lat,
+                    longitude: effective_lon,
+                    observer_altitude_m: effective_alt_m,
+                    radius_km: new_config.detection_radius_km,
+                    refresh_interval_s: new_config.refresh_interval_s,
+                    prediction_mode: new_config.prediction_mode,
+                });
+                self.config = new_config;
+            }
+        }
+
         // Detail panel must be added before the central panel -- panels
         // claim screen space in the order they're added, and the central
         // panel has to claim whatever's left last (see detail::render's
@@ -210,7 +292,7 @@ impl eframe::App for FlightScopeApp {
                     &snapshot,
                     observer.latitude,
                     observer.longitude,
-                    self.detection_radius_km,
+                    self.config.detection_radius_km,
                 )
                 .into_iter()
                 .find(|entry| entry.aircraft.icao_hex == selected_hex)
@@ -260,12 +342,13 @@ impl eframe::App for FlightScopeApp {
                     let detail_dimmed = dimmed || is_dropped;
                     let close_clicked = detail::render(
                         ui,
-                        self.dark_mode,
+                        self.config.dark_mode,
                         &ranked,
                         eta_observer.latitude,
                         eta_observer.longitude,
                         eta_observer.altitude_m,
                         detail_dimmed,
+                        self.config.units,
                     );
                     if close_clicked {
                         self.selected_icao_hex = None;
@@ -300,12 +383,13 @@ impl eframe::App for FlightScopeApp {
                         clicked_hex = main_list::render(
                             ui,
                             &ctx,
-                            self.dark_mode,
+                            self.config.dark_mode,
                             &snapshot,
                             &observer_location,
-                            self.detection_radius_km,
+                            self.config.detection_radius_km,
                             self.selected_icao_hex.as_deref(),
                             dimmed,
+                            self.config.units,
                         );
                     });
                     clicked_hex
@@ -318,12 +402,13 @@ impl eframe::App for FlightScopeApp {
                     // sized to the available space, it doesn't need one.
                     compass::render(
                         ui,
-                        self.dark_mode,
+                        self.config.dark_mode,
                         &snapshot,
                         &observer_location,
-                        self.detection_radius_km,
+                        self.config.detection_radius_km,
                         self.selected_icao_hex.as_deref(),
                         dimmed,
+                        self.config.units,
                     )
                 }
             };
@@ -433,7 +518,27 @@ mod tests {
     #[test]
     fn defaults_to_dark_mode() {
         // AC #4: dark is the DESIGN.md default.
-        assert!(FlightScopeApp::default().dark_mode);
+        assert!(FlightScopeApp::default().config.dark_mode);
+    }
+
+    #[test]
+    fn a_non_default_config_dark_mode_is_reflected_on_construction() {
+        // `FlightScopeApp::new`'s only logic beyond field assignment is
+        // `theme::apply(&cc.egui_ctx, config.dark_mode)` (covered directly
+        // by `theme.rs`'s own tests) -- `new` itself can't be unit-tested
+        // here since `eframe::CreationContext` isn't constructible outside
+        // a real `eframe::run_native` run. This exercises the same
+        // struct-construction pattern with a non-default `Config` to
+        // confirm `dark_mode: false` genuinely round-trips into `.config`,
+        // rather than something silently defaulting it back to `true`.
+        let app = FlightScopeApp {
+            config: Config {
+                dark_mode: false,
+                ..Config::default()
+            },
+            ..FlightScopeApp::default()
+        };
+        assert!(!app.config.dark_mode);
     }
 
     #[test]

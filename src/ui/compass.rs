@@ -14,6 +14,8 @@
 use eframe::egui;
 
 use crate::app::{AircraftWithPrediction, ObserverLocationState};
+use crate::config::Units;
+use crate::domain;
 
 use super::main_list;
 use super::theme;
@@ -40,6 +42,7 @@ const MIN_ROSE_SIDE_PX: f32 = 200.0;
 ///
 /// Returns the `icao_hex` of a marker clicked *this frame* (Story 2.2's own
 /// click-to-open-Detail trigger, Task 4), or `None` on every other frame.
+#[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling / main_list::render)
 pub fn render(
     ui: &mut egui::Ui,
     dark_mode: bool,
@@ -48,6 +51,7 @@ pub fn render(
     detection_radius_km: f64,
     selected_icao_hex: Option<&str>,
     dimmed: bool,
+    units: Units,
 ) -> Option<String> {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -116,9 +120,9 @@ pub fn render(
             // AC #8: hover-only, not always-on, unlike the mockup's static
             // illustration (see this file's module doc comment).
             let label = format!(
-                "{} · {:.1} km",
+                "{} · {}",
                 entry.aircraft.callsign.as_deref().unwrap_or("—"),
-                entry.distance_km
+                format_distance(entry.distance_km, units)
             );
             ui.painter().text(
                 marker_pos + egui::vec2(marker_radius + 4.0, 0.0),
@@ -155,6 +159,17 @@ fn marker_offset(
     let distance_fraction = (distance_km / detection_radius_km).clamp(0.0, 1.0) as f32;
     let angle_rad = bearing_deg.to_radians();
     rose_radius_px * distance_fraction * egui::vec2(angle_rad.sin() as f32, -angle_rad.cos() as f32)
+}
+
+/// Formats a distance in km per the Imperial/Metric units toggle (Epic 4,
+/// FR22) -- same conversion/direction reasoning as `main_list.rs`'s
+/// identical helper (distance is stored/computed internally in km, so
+/// Imperial is the direction that needs converting).
+fn format_distance(distance_km: f64, units: Units) -> String {
+    match units {
+        Units::Imperial => format!("{:.1} mi", domain::km_to_mi(distance_km)),
+        Units::Metric => format!("{distance_km:.1} km"),
+    }
 }
 
 /// Maps "is this the aircraft everything else agrees is 'the one'" to its
@@ -321,6 +336,12 @@ mod tests {
     }
 
     #[test]
+    fn format_distance_switches_unit_and_conversion_with_the_toggle() {
+        assert_eq!(format_distance(10.0, Units::Metric), "10.0 km");
+        assert_eq!(format_distance(10.0, Units::Imperial), "6.2 mi");
+    }
+
+    #[test]
     fn marker_offset_north_is_straight_up() {
         // North (0deg) should be negative-y (up) with no x component.
         let offset = marker_offset(0.0, 25.0, 50.0, 100.0);
@@ -368,7 +389,16 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(hover, |ui| {
-            render(ui, true, snapshot, observer_location, 50.0, None, false);
+            render(
+                ui,
+                true,
+                snapshot,
+                observer_location,
+                50.0,
+                None,
+                false,
+                Units::Imperial,
+            );
         });
 
         let press = egui::RawInput {
@@ -381,7 +411,16 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(press, |ui| {
-            render(ui, true, snapshot, observer_location, 50.0, None, false);
+            render(
+                ui,
+                true,
+                snapshot,
+                observer_location,
+                50.0,
+                None,
+                false,
+                Units::Imperial,
+            );
         });
 
         let release = egui::RawInput {
@@ -395,7 +434,16 @@ mod tests {
         };
         let mut clicked_hex = None;
         let _ = ctx.run_ui(release, |ui| {
-            clicked_hex = render(ui, true, snapshot, observer_location, 50.0, None, false);
+            clicked_hex = render(
+                ui,
+                true,
+                snapshot,
+                observer_location,
+                50.0,
+                None,
+                false,
+                Units::Imperial,
+            );
         });
         clicked_hex
     }
@@ -460,7 +508,16 @@ mod tests {
 
         for (snapshot, state) in cases {
             egui::__run_test_ui(|ui| {
-                render(ui, true, &snapshot, &state, 50.0, None, false);
+                render(
+                    ui,
+                    true,
+                    &snapshot,
+                    &state,
+                    50.0,
+                    None,
+                    false,
+                    Units::Imperial,
+                );
             });
         }
     }
@@ -475,7 +532,16 @@ mod tests {
         let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
 
         egui::__run_test_ui(|ui| {
-            render(ui, true, &snapshot, &resolved, 50.0, None, true);
+            render(
+                ui,
+                true,
+                &snapshot,
+                &resolved,
+                50.0,
+                None,
+                true,
+                Units::Imperial,
+            );
         });
     }
 }

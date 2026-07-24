@@ -10,6 +10,7 @@
 
 use eframe::egui;
 
+use crate::config::Units;
 use crate::domain;
 
 use super::confidence_badge;
@@ -26,6 +27,7 @@ use super::theme;
 /// order they're added and the central panel must claim the remainder last.
 ///
 /// Returns `true` if the close button was clicked this frame.
+#[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling / main_list::render)
 pub fn render(
     ui: &mut egui::Ui,
     dark_mode: bool,
@@ -34,6 +36,7 @@ pub fn render(
     observer_longitude: f64,
     observer_altitude_m: Option<f64>,
     dimmed: bool,
+    units: Units,
 ) -> bool {
     let palette = theme::Palette::for_theme(dark_mode);
     let mut close_clicked = false;
@@ -131,7 +134,7 @@ pub fn render(
                 ui,
                 &palette,
                 "Distance",
-                &format!("{:.1} km", ranked.distance_km),
+                &format_distance(ranked.distance_km, units),
                 data_color,
             );
             field_row(
@@ -158,7 +161,7 @@ pub fn render(
                 "Altitude",
                 &aircraft
                     .altitude_ft
-                    .map(|ft| format!("{ft:.0} ft"))
+                    .map(|ft| format_altitude(ft, units))
                     .unwrap_or_else(|| "—".to_string()),
                 data_color,
             );
@@ -210,6 +213,25 @@ pub fn render(
         });
 
     close_clicked
+}
+
+/// Formats a distance in km per the Imperial/Metric units toggle (Epic 4,
+/// FR22) -- same conversion/direction reasoning as `main_list.rs`'s/
+/// `compass.rs`'s identical helper.
+fn format_distance(distance_km: f64, units: Units) -> String {
+    match units {
+        Units::Imperial => format!("{:.1} mi", domain::km_to_mi(distance_km)),
+        Units::Metric => format!("{distance_km:.1} km"),
+    }
+}
+
+/// Formats an altitude in feet per the Imperial/Metric units toggle -- same
+/// conversion/direction reasoning as `main_list.rs`'s identical helper.
+fn format_altitude(altitude_ft: f64, units: Units) -> String {
+    match units {
+        Units::Imperial => format!("{altitude_ft:.0} ft"),
+        Units::Metric => format!("{:.0} m", domain::ft_to_m(altitude_ft)),
+    }
 }
 
 /// Field value text color -- extracted as a pure function (review patch,
@@ -354,10 +376,31 @@ mod tests {
     }
 
     #[test]
+    fn format_altitude_switches_unit_and_conversion_with_the_toggle() {
+        assert_eq!(format_altitude(10_000.0, Units::Imperial), "10000 ft");
+        assert_eq!(format_altitude(10_000.0, Units::Metric), "3048 m");
+    }
+
+    #[test]
+    fn format_distance_switches_unit_and_conversion_with_the_toggle() {
+        assert_eq!(format_distance(10.0, Units::Metric), "10.0 km");
+        assert_eq!(format_distance(10.0, Units::Imperial), "6.2 mi");
+    }
+
+    #[test]
     fn render_does_not_panic() {
         let ranked = sample_ranked("abc123");
         egui::__run_test_ui(|ui| {
-            let _ = render(ui, true, &ranked, 0.0, 0.0, Some(0.0), false);
+            let _ = render(
+                ui,
+                true,
+                &ranked,
+                0.0,
+                0.0,
+                Some(0.0),
+                false,
+                Units::Imperial,
+            );
         });
     }
 
@@ -366,7 +409,16 @@ mod tests {
         let ranked = sample_ranked_with_prediction("abc123");
         for dark_mode in [true, false] {
             egui::__run_test_ui(|ui| {
-                let _ = render(ui, dark_mode, &ranked, 0.0, 0.0, Some(0.0), false);
+                let _ = render(
+                    ui,
+                    dark_mode,
+                    &ranked,
+                    0.0,
+                    0.0,
+                    Some(0.0),
+                    false,
+                    Units::Imperial,
+                );
             });
         }
     }
@@ -375,7 +427,16 @@ mod tests {
     fn render_does_not_panic_when_dimmed() {
         let ranked = sample_ranked_with_prediction("abc123");
         egui::__run_test_ui(|ui| {
-            let _ = render(ui, true, &ranked, 0.0, 0.0, Some(0.0), true);
+            let _ = render(
+                ui,
+                true,
+                &ranked,
+                0.0,
+                0.0,
+                Some(0.0),
+                true,
+                Units::Imperial,
+            );
         });
     }
 }

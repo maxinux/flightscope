@@ -1,0 +1,503 @@
+//! The Settings surface (FR22) -- reached via a persistent header entry
+//! point (EXPERIENCE.md IA: "Persistent entry point (header icon)"), not a
+//! `View` tab alongside Main List/Compass View. One row per setting per the
+//! `components.settings-control` DESIGN.md token: label + control,
+//! inline-editable, immediate-save -- no separate "Save" step
+//! (EXPERIENCE.md Component Patterns).
+//!
+//! `render` never writes the TOML file or a shared `Config` value directly
+//! (AD-7) -- it only returns the fully-updated `Config` the moment a row
+//! commits a *valid* change; the caller (`ui/mod.rs`) routes that through
+//! `app/`'s `apply_settings_change`/`persist_config`, which remain the sole
+//! writer.
+//!
+//! No DESIGN.md token specifies a focus-highlight animation beyond
+//! `border-focus: accent-amber`; every row uses a static `border-hairline`
+//! border instead of engineering egui's two-pass focus-state re-styling for
+//! that cosmetic nuance -- a disclosed, reasonable simplification, the same
+//! "no exact spec, reasonable default" precedent this project has used
+//! throughout (e.g. Story 1.5's Detail panel visual composition).
+
+use eframe::egui;
+
+use crate::config::{self, Config, ManualLocation, PredictionMode, Provider, Units};
+
+use super::theme;
+
+/// Renders the Settings panel as a resizable side panel (same
+/// `egui::Panel::right` shape `detail::render` already established, so it
+/// composes correctly alongside Aircraft Detail if both happen to be open).
+///
+/// `resolved_lat`/`resolved_lon`/`resolved_alt_m` seed the location row's
+/// starting values when `current.location` is `None` (no manual override
+/// set yet) -- editing starts from wherever the observer is *actually*
+/// resolved to, not `(0.0, 0.0)` (null island).
+///
+/// Returns `(close_clicked, updated_config)`. `updated_config` is `Some`
+/// only on the frame a row commits a *valid* change (AC #3); invalid input
+/// renders inline error text under that row instead and returns `None` for
+/// that frame, leaving every other row still interactive.
+pub fn render(
+    ui: &mut egui::Ui,
+    dark_mode: bool,
+    current: &Config,
+    resolved_lat: f64,
+    resolved_lon: f64,
+    resolved_alt_m: Option<f64>,
+) -> (bool, Option<Config>) {
+    let palette = theme::Palette::for_theme(dark_mode);
+    let mut close_clicked = false;
+    let mut result: Option<Config> = None;
+
+    egui::Panel::right("settings_panel")
+        .frame(
+            egui::Frame::new()
+                .fill(palette.surface_overlay)
+                .inner_margin(theme::spacing::GUTTER as i8)
+                .corner_radius(theme::rounding::MD),
+        )
+        // Bounded so the panel can't be dragged illegibly narrow or wide
+        // enough to squeeze the central content away entirely -- same
+        // reasoning/window-size assumptions `detail::render`'s own
+        // `size_range` already documents.
+        .size_range(280.0..=440.0)
+        .default_size(340.0)
+        .show_inside(ui, |ui| {
+            if ui
+                .button(egui::RichText::new("✕ Close").font(theme::font_id_ui()))
+                .clicked()
+            {
+                close_clicked = true;
+            }
+            ui.add_space(theme::spacing::S3);
+
+            ui.label(egui::RichText::new("Settings").font(theme::font_id_heading()));
+            ui.add_space(theme::spacing::S3);
+
+            let mut lat = current
+                .location
+                .as_ref()
+                .map(|loc| loc.latitude)
+                .unwrap_or(resolved_lat);
+            let mut lon = current
+                .location
+                .as_ref()
+                .map(|loc| loc.longitude)
+                .unwrap_or(resolved_lon);
+            if numeric_row(
+                ui,
+                &palette,
+                "Latitude",
+                ui.id().with("settings_lat_err"),
+                &mut lat,
+                0.01,
+                validate_latitude,
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.location = Some(ManualLocation {
+                    latitude: lat,
+                    longitude: lon,
+                });
+                result = Some(updated);
+            }
+            if numeric_row(
+                ui,
+                &palette,
+                "Longitude",
+                ui.id().with("settings_lon_err"),
+                &mut lon,
+                0.01,
+                validate_longitude,
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.location = Some(ManualLocation {
+                    latitude: lat,
+                    longitude: lon,
+                });
+                result = Some(updated);
+            }
+
+            let mut altitude = current
+                .observer_altitude_m
+                .or(resolved_alt_m)
+                .unwrap_or(0.0);
+            if numeric_row(
+                ui,
+                &palette,
+                "Altitude (m)",
+                ui.id().with("settings_alt_err"),
+                &mut altitude,
+                1.0,
+                validate_altitude,
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.observer_altitude_m = Some(altitude);
+                result = Some(updated);
+            }
+
+            ui.add_space(theme::spacing::S2);
+            ui.label(
+                egui::RichText::new("Detection Radius")
+                    .font(theme::font_id_ui())
+                    .color(palette.ink_secondary),
+            );
+            ui.horizontal(|ui| {
+                for preset in config::RADIUS_PRESETS_KM {
+                    let selected = (current.detection_radius_km - preset).abs() < f64::EPSILON;
+                    let text =
+                        egui::RichText::new(format!("{preset:.0} km")).font(theme::font_id_ui());
+                    let button = egui::Button::new(text).fill(if selected {
+                        palette.surface_overlay
+                    } else {
+                        palette.surface_raised
+                    });
+                    if ui.add(button).clicked() && result.is_none() {
+                        let mut updated = current.clone();
+                        updated.detection_radius_km = preset;
+                        result = Some(updated);
+                    }
+                }
+            });
+            let mut radius = current.detection_radius_km;
+            if numeric_row(
+                ui,
+                &palette,
+                "Custom radius (km)",
+                ui.id().with("settings_radius_err"),
+                &mut radius,
+                1.0,
+                validate_radius,
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.detection_radius_km = radius;
+                result = Some(updated);
+            }
+
+            let mut refresh_interval = current.refresh_interval_s;
+            if numeric_row(
+                ui,
+                &palette,
+                "Refresh Interval (s)",
+                ui.id().with("settings_refresh_err"),
+                &mut refresh_interval,
+                1.0,
+                validate_refresh_interval,
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.refresh_interval_s = refresh_interval;
+                result = Some(updated);
+            }
+
+            ui.add_space(theme::spacing::S2);
+            if let Some(new_provider) = enum_row(
+                ui,
+                &palette,
+                "Provider",
+                "settings_provider",
+                current.provider,
+                &[(Provider::AdsbExchange, "ADS-B Exchange")],
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.provider = new_provider;
+                result = Some(updated);
+            }
+
+            if let Some(new_units) = enum_row(
+                ui,
+                &palette,
+                "Units",
+                "settings_units",
+                current.units,
+                &[(Units::Imperial, "Imperial"), (Units::Metric, "Metric")],
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.units = new_units;
+                result = Some(updated);
+            }
+
+            if let Some(new_prediction_mode) = enum_row(
+                ui,
+                &palette,
+                "Prediction Mode",
+                "settings_prediction_mode",
+                current.prediction_mode,
+                &[
+                    (PredictionMode::Off, "Off"),
+                    (PredictionMode::Estimated, "Estimated"),
+                ],
+            ) && result.is_none()
+            {
+                let mut updated = current.clone();
+                updated.prediction_mode = new_prediction_mode;
+                result = Some(updated);
+            }
+
+            egui::Frame::new()
+                .fill(palette.surface_raised)
+                .stroke(egui::Stroke::new(1.0_f32, palette.border_hairline))
+                .corner_radius(theme::rounding::SM)
+                .inner_margin(egui::Margin::symmetric(
+                    theme::spacing::S3 as i8,
+                    theme::spacing::S2 as i8,
+                ))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Theme")
+                                .font(theme::font_id_ui())
+                                .color(palette.ink_secondary),
+                        );
+                        let mut theme_dark_mode = current.dark_mode;
+                        if ui.checkbox(&mut theme_dark_mode, "Dark mode").changed()
+                            && result.is_none()
+                        {
+                            let mut updated = current.clone();
+                            updated.dark_mode = theme_dark_mode;
+                            result = Some(updated);
+                        }
+                    });
+                });
+            ui.add_space(theme::spacing::S2);
+        });
+
+    (close_clicked, result)
+}
+
+/// One `{components.settings-control}` row for an `f64` field: label + a
+/// free-typed/dragged numeric control (deliberately unclamped -- see this
+/// file's own doc comment on why validation is explicit/visible rather than
+/// silent `DragValue` range-clamping) + persisted inline error text (via
+/// `egui`'s own `Id`-keyed temp storage, the idiomatic place for
+/// cross-frame UI-local state that doesn't belong in the app's core data
+/// model). Returns `true` only on the frame a *valid* change commits.
+fn numeric_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    label: &str,
+    error_id: egui::Id,
+    value: &mut f64,
+    speed: f64,
+    validate: fn(f64) -> Result<(), &'static str>,
+) -> bool {
+    let mut valid_change = false;
+
+    egui::Frame::new()
+        .fill(palette.surface_raised)
+        .stroke(egui::Stroke::new(1.0_f32, palette.border_hairline))
+        .corner_radius(theme::rounding::SM)
+        .inner_margin(egui::Margin::symmetric(
+            theme::spacing::S3 as i8,
+            theme::spacing::S2 as i8,
+        ))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(theme::font_id_ui())
+                        .color(palette.ink_secondary),
+                );
+                let response = ui.add(egui::DragValue::new(value).speed(speed));
+                if response.changed() {
+                    match validate(*value) {
+                        Ok(()) => {
+                            ui.ctx().data_mut(|d| d.remove_temp::<String>(error_id));
+                            valid_change = true;
+                        }
+                        Err(message) => {
+                            ui.ctx()
+                                .data_mut(|d| d.insert_temp(error_id, message.to_string()));
+                        }
+                    }
+                }
+            });
+        });
+
+    if let Some(error) = ui.ctx().data(|d| d.get_temp::<String>(error_id)) {
+        ui.label(
+            egui::RichText::new(error)
+                .font(theme::font_id_ui())
+                .color(palette.accent_red),
+        );
+    }
+    ui.add_space(theme::spacing::S2);
+
+    valid_change
+}
+
+/// One `{components.settings-control}` row for a small fixed-choice enum
+/// (Provider/Units/Prediction Mode) via `egui::ComboBox` -- every option is
+/// structurally valid, so unlike `numeric_row` there's no invalid state to
+/// guard against. Returns `Some(new_value)` only on the frame a different
+/// option is picked.
+fn enum_row<T: PartialEq + Copy>(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    label: &str,
+    id_salt: &str,
+    current: T,
+    options: &[(T, &str)],
+) -> Option<T> {
+    let mut selected = current;
+    let mut changed = false;
+    let current_label = options
+        .iter()
+        .find(|(value, _)| *value == current)
+        .map(|(_, text)| *text)
+        .unwrap_or("");
+
+    egui::Frame::new()
+        .fill(palette.surface_raised)
+        .stroke(egui::Stroke::new(1.0_f32, palette.border_hairline))
+        .corner_radius(theme::rounding::SM)
+        .inner_margin(egui::Margin::symmetric(
+            theme::spacing::S3 as i8,
+            theme::spacing::S2 as i8,
+        ))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(theme::font_id_ui())
+                        .color(palette.ink_secondary),
+                );
+                egui::ComboBox::from_id_salt(id_salt)
+                    .selected_text(
+                        egui::RichText::new(current_label)
+                            .font(theme::font_id_ui())
+                            .color(palette.ink_primary),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (value, text) in options {
+                            if ui.selectable_value(&mut selected, *value, *text).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+            });
+        });
+    ui.add_space(theme::spacing::S2);
+
+    changed.then_some(selected)
+}
+
+fn validate_latitude(latitude: f64) -> Result<(), &'static str> {
+    if latitude.is_finite() && (-90.0..=90.0).contains(&latitude) {
+        Ok(())
+    } else {
+        Err("Latitude must be between -90 and 90")
+    }
+}
+
+fn validate_longitude(longitude: f64) -> Result<(), &'static str> {
+    if longitude.is_finite() && (-180.0..=180.0).contains(&longitude) {
+        Ok(())
+    } else {
+        Err("Longitude must be between -180 and 180")
+    }
+}
+
+fn validate_altitude(altitude: f64) -> Result<(), &'static str> {
+    if altitude.is_finite() {
+        Ok(())
+    } else {
+        Err("Altitude must be a finite number")
+    }
+}
+
+fn validate_radius(radius: f64) -> Result<(), &'static str> {
+    if radius.is_finite() && radius > 0.0 {
+        Ok(())
+    } else {
+        Err("Detection Radius must be a positive number")
+    }
+}
+
+fn validate_refresh_interval(interval: f64) -> Result<(), &'static str> {
+    if interval.is_finite()
+        && (config::MIN_REFRESH_INTERVAL_S..=config::MAX_REFRESH_INTERVAL_S).contains(&interval)
+    {
+        Ok(())
+    } else {
+        Err("Refresh interval must be within the allowed range")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_latitude_accepts_range_boundaries_and_rejects_outside() {
+        assert!(validate_latitude(-90.0).is_ok());
+        assert!(validate_latitude(90.0).is_ok());
+        assert!(validate_latitude(0.0).is_ok());
+        assert!(validate_latitude(-90.1).is_err());
+        assert!(validate_latitude(90.1).is_err());
+        assert!(validate_latitude(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn validate_longitude_accepts_range_boundaries_and_rejects_outside() {
+        assert!(validate_longitude(-180.0).is_ok());
+        assert!(validate_longitude(180.0).is_ok());
+        assert!(validate_longitude(-180.1).is_err());
+        assert!(validate_longitude(180.1).is_err());
+        assert!(validate_longitude(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn validate_altitude_rejects_only_non_finite_values() {
+        assert!(validate_altitude(-500.0).is_ok());
+        assert!(validate_altitude(9000.0).is_ok());
+        assert!(validate_altitude(f64::NAN).is_err());
+        assert!(validate_altitude(f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn validate_radius_rejects_zero_negative_and_nan() {
+        assert!(validate_radius(50.0).is_ok());
+        assert!(validate_radius(0.0).is_err());
+        assert!(validate_radius(-10.0).is_err());
+        assert!(validate_radius(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn validate_refresh_interval_accepts_only_the_configured_range() {
+        assert!(validate_refresh_interval(config::MIN_REFRESH_INTERVAL_S).is_ok());
+        assert!(validate_refresh_interval(config::MAX_REFRESH_INTERVAL_S).is_ok());
+        assert!(validate_refresh_interval(config::MIN_REFRESH_INTERVAL_S - 1.0).is_err());
+        assert!(validate_refresh_interval(config::MAX_REFRESH_INTERVAL_S + 1.0).is_err());
+        assert!(validate_refresh_interval(f64::NAN).is_err());
+    }
+
+    #[test]
+    fn render_does_not_panic() {
+        let config = Config::default();
+        for dark_mode in [true, false] {
+            egui::__run_test_ui(|ui| {
+                let _ = render(ui, dark_mode, &config, 0.0, 0.0, Some(0.0));
+            });
+        }
+    }
+
+    #[test]
+    fn render_does_not_panic_with_a_manual_location_already_set() {
+        let config = Config {
+            location: Some(ManualLocation {
+                latitude: 39.7392,
+                longitude: -104.9903,
+            }),
+            ..Config::default()
+        };
+        egui::__run_test_ui(|ui| {
+            let _ = render(ui, true, &config, 0.0, 0.0, None);
+        });
+    }
+}

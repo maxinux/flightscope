@@ -69,6 +69,6 @@ development_status:
   3-5-offline-degradation: done
   epic-3-retrospective: optional
 
-  epic-4: backlog
-  4-1-settings-surface-live-configuration: backlog
+  epic-4: in-progress
+  4-1-settings-surface-live-configuration: review
   epic-4-retrospective: optional

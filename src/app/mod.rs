@@ -115,14 +115,43 @@ pub enum DataSourceStatus {
     Offline,
 }
 
+/// The subset of `start_polling`'s parameters that can change live via
+/// Settings (Epic 4, Story 4.1, AD-7) without restarting the polling
+/// thread. Seeded once by `start_polling`, then re-read from
+/// `AircraftStateManager::live_poll_params` at the top of every poll cycle
+/// -- see that function's loop body. `Copy` since it's a small, cheaply
+/// cloned value snapshot, same reasoning `DataSourceStatus` already uses.
+#[derive(Debug, Clone, Copy)]
+pub struct LivePollParams {
+    pub latitude: f64,
+    pub longitude: f64,
+    pub observer_altitude_m: Option<f64>,
+    pub radius_km: f64,
+    pub refresh_interval_s: f64,
+    pub prediction_mode: PredictionMode,
+}
+
 /// Holds the latest fetched aircraft snapshot behind shared state, and owns
 /// the background tokio-driven polling loop that keeps it fresh -- the
 /// concrete form of AD-5's "the app layer hands the UI a snapshot (channel
 /// or shared state), not a future." Story 1.4 is the first `ui/` consumer,
-/// via `snapshot_handle()`.
+/// via `snapshot_handle()`. Story 4.1 adds `observer_location` (moved in
+/// from being separately owned by `main.rs`) and `live_poll_params` --
+/// `app/` needs to be the sole writer of both once Settings can change
+/// either live (AD-7), and pairing their updates under one method
+/// (`apply_settings_change`) needs them both owned here.
 pub struct AircraftStateManager {
     snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
     data_source_status: Arc<Mutex<DataSourceStatus>>,
+    observer_location: Arc<Mutex<ObserverLocationState>>,
+    live_poll_params: Arc<Mutex<LivePollParams>>,
+    /// Wakes the polling loop's `tokio::select!` the moment
+    /// `apply_settings_change` lands, so a shortened `refresh_interval_s`
+    /// takes effect on the *next* fetch rather than waiting out however
+    /// much of the *previous, longer* interval was already in flight --
+    /// `interval.tick().await` alone has no way to be interrupted early by
+    /// a value change made while it's already sleeping.
+    settings_changed: Arc<tokio::sync::Notify>,
 }
 
 impl AircraftStateManager {
@@ -132,6 +161,19 @@ impl AircraftStateManager {
             // Nothing has been fetched yet -- `Offline` is more honest than
             // `Live` as the pre-first-fetch default.
             data_source_status: Arc::new(Mutex::new(DataSourceStatus::Offline)),
+            observer_location: Arc::new(Mutex::new(ObserverLocationState::Pending)),
+            // Placeholder -- `start_polling` overwrites this with the real
+            // resolved values before the polling loop's first tick; nothing
+            // reads it before that point.
+            live_poll_params: Arc::new(Mutex::new(LivePollParams {
+                latitude: 0.0,
+                longitude: 0.0,
+                observer_altitude_m: None,
+                radius_km: 0.0,
+                refresh_interval_s: 300.0,
+                prediction_mode: PredictionMode::Off,
+            })),
+            settings_changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
@@ -170,6 +212,77 @@ impl AircraftStateManager {
         Arc::clone(&self.data_source_status)
     }
 
+    /// The current observer location, as `app/` understands it (Story 4.1
+    /// moved this in from being separately owned by `main.rs`, so `app/`
+    /// can be the sole writer once Settings can change it live too). Same
+    /// poison-recovery reasoning as `snapshot()`.
+    pub fn observer_location(&self) -> ObserverLocationState {
+        self.observer_location
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A cheap `Arc::clone` of the internal observer-location value, same
+    /// reasoning as `snapshot_handle()`. `main.rs`'s initial FR-4 location
+    /// resolution writes here directly (via `resolve_and_start_polling`);
+    /// `apply_settings_change` (Story 4.1) is the only other writer.
+    pub fn observer_location_handle(&self) -> Arc<Mutex<ObserverLocationState>> {
+        Arc::clone(&self.observer_location)
+    }
+
+    /// Persists `config` to `path` (Epic 4, Story 4.1; AD-7: "`app/` also
+    /// owns whether/when the change is persisted back to the TOML file")
+    /// -- a thin wrapper so `ui/settings.rs` never calls `Config::save`
+    /// directly itself (AD-1: "`ui/` depends only on `app/`'s public
+    /// API"), even though the actual serialization logic stays in
+    /// `config.rs`. Logs and does not panic on failure (disk full,
+    /// permissions) -- the in-memory settings change (via
+    /// `apply_settings_change`) still applies even if the write-back
+    /// fails, matching this project's "log and continue, never corrupt
+    /// live state over a persistence failure" precedent (cache/provider
+    /// failures already follow this).
+    pub fn persist_config(&self, config: &crate::config::Config, path: &std::path::Path) {
+        if let Err(err) = config.save(path) {
+            log::warn!("Failed to persist config to {}: {err}", path.display());
+        }
+    }
+
+    /// Applies a confirmed Settings change (Epic 4, Story 4.1; AD-7: "the
+    /// sole writer... pushes a reload signal to subscribed adapters") --
+    /// updates the live polling parameters `start_polling`'s loop re-reads
+    /// each tick, and the observer location `ui/` reads for its own
+    /// distance/bearing/ETA calculations, together under one call so the
+    /// two can never be observed out of sync with each other (same atomic
+    /// paired-lock discipline `snapshot`/`data_source_status` already use,
+    /// Story 3.4/3.5's own code-review-fixed precedent). This does **not**
+    /// re-run the FR-4 location fallback chain -- the user is explicitly
+    /// overriding the observer position via Settings, exactly as if
+    /// they'd put `[location]` in the TOML file to begin with, just
+    /// without restarting.
+    pub fn apply_settings_change(&self, params: LivePollParams) {
+        let mut poll_guard = self
+            .live_poll_params
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut location_guard = self
+            .observer_location
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *poll_guard = params;
+        *location_guard = ObserverLocationState::Resolved(Location {
+            latitude: params.latitude,
+            longitude: params.longitude,
+            altitude_m: params.observer_altitude_m,
+        });
+        drop(poll_guard);
+        drop(location_guard);
+        // Wakes the polling loop immediately (see `settings_changed`'s own
+        // doc comment) -- harmless to call even when `refresh_interval_s`
+        // didn't change; the loop just re-checks and goes back to waiting.
+        self.settings_changed.notify_one();
+    }
+
     /// Starts polling `provider` on its own dedicated OS thread running a
     /// single-threaded tokio runtime -- `eframe::run_native` blocks the main
     /// thread with its own event loop, so this can't run there (AD-5: never
@@ -197,36 +310,98 @@ impl AircraftStateManager {
     /// (same "logged, loop simply ticks again" resilience shape the
     /// existing `Err(err) => ...` arm below already uses for provider
     /// failures).
-    #[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a config-struct wrapper isn't warranted by this story's scope
-    pub fn start_polling<P, C>(
-        &self,
-        provider: P,
-        cache: Option<C>,
-        latitude: f64,
-        longitude: f64,
-        radius_km: f64,
-        refresh_interval_s: f64,
-        prediction_mode: PredictionMode,
-    ) where
+    /// Takes `initial_params` as one `LivePollParams` value (Story 4.1
+    /// review-anticipated refactor -- this signature used to be 5 loose
+    /// positional f64/enum arguments, flagged by Story 3.3's own code
+    /// review as a `PollConfig`-style refactor candidate once a story
+    /// needed to add more of them; Story 4.1's `LivePollParams` is exactly
+    /// that struct, so `start_polling` folds its own initial values into
+    /// it too rather than keeping two overlapping parameter lists) instead
+    /// of separate arguments -- it's seeded into `live_poll_params` before
+    /// the polling loop starts, and the loop re-reads that shared value
+    /// every tick afterward rather than closing over these initial values
+    /// forever (which is what made no live reload possible before this
+    /// story).
+    pub fn start_polling<P, C>(&self, provider: P, cache: Option<C>, initial_params: LivePollParams)
+    where
         P: AircraftProvider + Send + 'static,
         C: Cache + Send + 'static,
     {
+        *self
+            .live_poll_params
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = initial_params;
+
         let snapshot = Arc::clone(&self.snapshot);
         let data_source_status = Arc::clone(&self.data_source_status);
+        let live_poll_params = Arc::clone(&self.live_poll_params);
+        let settings_changed = Arc::clone(&self.settings_changed);
+        let initial_refresh_interval_s = initial_params.refresh_interval_s;
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .expect("current-thread tokio runtime should build");
             runtime.block_on(async move {
+                let mut current_refresh_interval_s = initial_refresh_interval_s;
                 let mut interval =
-                    tokio::time::interval(Duration::from_secs_f64(refresh_interval_s));
+                    tokio::time::interval(Duration::from_secs_f64(current_refresh_interval_s));
                 loop {
-                    interval.tick().await;
-                    match provider.fetch(latitude, longitude, radius_km).await {
+                    // `interval.tick().await` alone can't be interrupted by
+                    // a settings change that lands while it's already
+                    // sleeping out the *previous* (possibly much longer)
+                    // period -- racing it against `settings_changed`
+                    // (notified by `apply_settings_change`) lets a
+                    // shortened `refresh_interval_s` rebuild the interval
+                    // and wait out only the *new*, shorter period instead.
+                    tokio::select! {
+                        _ = interval.tick() => {}
+                        _ = settings_changed.notified() => {
+                            let params = *live_poll_params
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            // `tokio::time::interval`'s period is fixed at
+                            // construction -- a changed `refresh_interval_s`
+                            // needs a freshly built `Interval`, not just a
+                            // value swap. `interval_at` (not `interval`) so
+                            // the new interval's first tick fires exactly
+                            // one new-period from *now*, avoiding
+                            // `interval`'s own immediate-first-tick
+                            // behavior causing an unwanted extra fetch
+                            // right after the change.
+                            if params.refresh_interval_s != current_refresh_interval_s {
+                                current_refresh_interval_s = params.refresh_interval_s;
+                                let period = Duration::from_secs_f64(current_refresh_interval_s);
+                                interval = tokio::time::interval_at(
+                                    tokio::time::Instant::now() + period,
+                                    period,
+                                );
+                            }
+                            // Reschedule, don't fetch this iteration -- a
+                            // settings change alone isn't a fetch trigger,
+                            // only the interval firing is (lat/lon/radius/
+                            // prediction_mode changes are picked up on
+                            // whichever tick fires next, same as always).
+                            continue;
+                        }
+                    }
+
+                    // Re-read live params fresh every tick -- this is what
+                    // makes a Settings-driven change (`apply_settings_change`)
+                    // take effect on the *next* fetch without restarting the
+                    // thread, rather than the previous behavior of closing
+                    // over these values once at spawn time forever.
+                    let params = *live_poll_params
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+                    match provider
+                        .fetch(params.latitude, params.longitude, params.radius_km)
+                        .await
+                    {
                         Ok(aircraft) => {
                             let count = aircraft.len();
-                            let with_predictions = to_predicted(aircraft, prediction_mode);
+                            let with_predictions = to_predicted(aircraft, params.prediction_mode);
                             // Only clones `with_predictions` when a cache is
                             // actually configured, so the no-cache path (the
                             // common case today, since main.rs falls back to
@@ -299,7 +474,8 @@ impl AircraftStateManager {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             match fallback {
                                 Some(cached) => {
-                                    let with_predictions = to_predicted(cached, prediction_mode);
+                                    let with_predictions =
+                                        to_predicted(cached, params.prediction_mode);
                                     let count = with_predictions.len();
                                     *snapshot_guard = with_predictions;
                                     *status_guard = DataSourceStatus::Stale;
@@ -527,6 +703,34 @@ mod tests {
         }
     }
 
+    /// A provider that records the `(latitude, longitude, radius_km)` it
+    /// was actually called with on every `fetch` -- unlike every provider
+    /// double above (which only count calls or return a fixed/sequenced
+    /// outcome), this is needed to prove `apply_settings_change`'s new
+    /// coordinates/radius are genuinely read on the *next* fetch, not just
+    /// that a fetch happened at all.
+    struct ArgRecordingProvider {
+        calls: Arc<Mutex<Vec<(f64, f64, f64)>>>,
+    }
+
+    impl AircraftProvider for ArgRecordingProvider {
+        fn name(&self) -> &'static str {
+            "arg-recording"
+        }
+        async fn fetch(
+            &self,
+            latitude: f64,
+            longitude: f64,
+            radius_km: f64,
+        ) -> Result<Vec<NormalizedAircraft>, ProviderError> {
+            self.calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((latitude, longitude, radius_km));
+            Ok(vec![sample_aircraft()])
+        }
+    }
+
     use crate::ports::CacheError;
 
     /// A `Cache` that always succeeds and does nothing -- for tests that
@@ -604,6 +808,21 @@ mod tests {
         }
     }
 
+    /// Every existing `start_polling` test uses the same
+    /// latitude/longitude/radius/refresh-interval (0.0, 0.0, 50.0, 0.05s --
+    /// fast enough for `wait_until`'s 2s budget), only `prediction_mode`
+    /// ever varies -- this is the one knob callers below actually need.
+    fn test_params(prediction_mode: PredictionMode) -> LivePollParams {
+        LivePollParams {
+            latitude: 0.0,
+            longitude: 0.0,
+            observer_altitude_m: None,
+            radius_km: 50.0,
+            refresh_interval_s: 0.05,
+            prediction_mode,
+        }
+    }
+
     fn sample_aircraft() -> NormalizedAircraft {
         NormalizedAircraft {
             icao_hex: "abc123".to_string(),
@@ -652,11 +871,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -677,11 +892,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -713,11 +924,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Estimated,
+            test_params(PredictionMode::Estimated),
         );
 
         assert!(
@@ -737,11 +944,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -768,15 +971,7 @@ mod tests {
         let cache = RecordingCache {
             upserted: Arc::clone(&upserted),
         };
-        manager.start_polling(
-            provider,
-            Some(cache),
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
-        );
+        manager.start_polling(provider, Some(cache), test_params(PredictionMode::Off));
 
         assert!(
             wait_until(
@@ -805,11 +1000,7 @@ mod tests {
         manager.start_polling(
             provider,
             Some(FailingCache),
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -831,11 +1022,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -857,15 +1044,7 @@ mod tests {
         let cache = SeededCache {
             aircraft: vec![sample_aircraft()],
         };
-        manager.start_polling(
-            provider,
-            Some(cache),
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
-        );
+        manager.start_polling(provider, Some(cache), test_params(PredictionMode::Off));
 
         assert!(
             wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
@@ -890,15 +1069,7 @@ mod tests {
         let cache = SeededCache {
             aircraft: vec![too_old],
         };
-        manager.start_polling(
-            provider,
-            Some(cache),
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
-        );
+        manager.start_polling(provider, Some(cache), test_params(PredictionMode::Off));
 
         assert!(
             wait_until(
@@ -924,11 +1095,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -954,11 +1121,7 @@ mod tests {
         manager.start_polling(
             provider,
             Some(FailingCache),
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -1000,11 +1163,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -1037,11 +1196,7 @@ mod tests {
         manager.start_polling(
             provider,
             Some(FailingCache),
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -1076,11 +1231,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
-            0.0,
-            0.0,
-            50.0,
-            0.05,
-            PredictionMode::Off,
+            test_params(PredictionMode::Off),
         );
 
         assert!(
@@ -1104,6 +1255,140 @@ mod tests {
                 Duration::from_secs(2)
             ),
             "a third fetch succeeding again should recover status to Live, not stay stuck at Offline"
+        );
+    }
+
+    #[test]
+    fn apply_settings_change_updates_the_next_fetchs_coordinates_and_radius() {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = ArgRecordingProvider {
+            calls: Arc::clone(&calls),
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            LivePollParams {
+                latitude: 1.0,
+                longitude: 2.0,
+                observer_altitude_m: None,
+                radius_km: 10.0,
+                refresh_interval_s: 0.05,
+                prediction_mode: PredictionMode::Off,
+            },
+        );
+
+        assert!(
+            wait_until(|| !calls.lock().unwrap().is_empty(), Duration::from_secs(2)),
+            "first fetch should happen with the initial params"
+        );
+        assert_eq!(calls.lock().unwrap()[0], (1.0, 2.0, 10.0));
+
+        manager.apply_settings_change(LivePollParams {
+            latitude: 5.0,
+            longitude: 6.0,
+            observer_altitude_m: None,
+            radius_km: 20.0,
+            refresh_interval_s: 0.05,
+            prediction_mode: PredictionMode::Off,
+        });
+
+        assert!(
+            wait_until(|| calls.lock().unwrap().len() >= 2, Duration::from_secs(2)),
+            "a second fetch should happen after the settings change"
+        );
+        let last_call = *calls.lock().unwrap().last().unwrap();
+        assert_eq!(
+            last_call,
+            (5.0, 6.0, 20.0),
+            "the next fetch after apply_settings_change should use the new coordinates/radius, not the ones already in flight"
+        );
+    }
+
+    #[test]
+    fn apply_settings_change_updates_prediction_mode_for_the_next_fetch() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Ok(vec![sample_aircraft_with_speed_and_heading()]),
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "first fetch should populate the snapshot"
+        );
+        assert!(
+            manager.snapshot()[0].prediction.is_none(),
+            "Off mode should not attach a prediction"
+        );
+
+        manager.apply_settings_change(test_params(PredictionMode::Estimated));
+
+        assert!(
+            wait_until(
+                || manager
+                    .snapshot()
+                    .first()
+                    .is_some_and(|entry| entry.prediction.is_some()),
+                Duration::from_secs(2)
+            ),
+            "the next fetch after switching to Estimated mode should attach a prediction"
+        );
+    }
+
+    #[test]
+    fn apply_settings_change_shortens_the_refresh_interval_without_waiting_out_the_old_period() {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = FakeProvider {
+            calls: Arc::clone(&calls),
+            result: || Ok(vec![sample_aircraft()]),
+        };
+        // A long initial interval -- if a settings-driven shortened
+        // interval didn't take effect until the old one finished, this
+        // test would time out waiting on a second fetch stuck behind a 30s
+        // wait.
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            LivePollParams {
+                latitude: 0.0,
+                longitude: 0.0,
+                observer_altitude_m: None,
+                radius_km: 50.0,
+                refresh_interval_s: 30.0,
+                prediction_mode: PredictionMode::Off,
+            },
+        );
+
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 1,
+                Duration::from_secs(2)
+            ),
+            "first fetch should happen quickly (a fresh interval's first tick fires immediately)"
+        );
+
+        manager.apply_settings_change(LivePollParams {
+            latitude: 0.0,
+            longitude: 0.0,
+            observer_altitude_m: None,
+            radius_km: 50.0,
+            refresh_interval_s: 0.05,
+            prediction_mode: PredictionMode::Off,
+        });
+
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 2,
+                Duration::from_secs(2)
+            ),
+            "a shortened refresh interval should produce a second fetch well within 2s, not wait out the original 30s period"
         );
     }
 }

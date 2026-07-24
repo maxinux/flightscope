@@ -8,7 +8,9 @@ use flightscope::adapters::location::{
     geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
 };
 use flightscope::adapters::providers::adsb_exchange::AdsbExchangeSource;
-use flightscope::app::{AircraftStateManager, ObserverLocationState, resolve_location};
+use flightscope::app::{
+    AircraftStateManager, LivePollParams, ObserverLocationState, resolve_location,
+};
 use flightscope::config::{Config, ConfigError, default_config_path};
 use flightscope::ports::{Location, LocationSource};
 
@@ -21,14 +23,25 @@ fn main() -> eframe::Result {
     // stay backgrounded).
     let config = load_config_or_default();
 
-    let manager = AircraftStateManager::new();
+    let config_path = default_config_path();
+    // `Arc`-wrapped (Story 4.1) -- `manager` is moved into the background
+    // polling thread below, but `ui/`'s `FlightScopeApp` also needs to call
+    // `apply_settings_change`/`persist_config` on it directly (a Settings
+    // commit), which a plain by-value move would make impossible; every
+    // other piece of shared state already went through `Arc<Mutex<_>>`
+    // handles, `manager` itself just needed the same treatment once it
+    // gained callable mutation methods `ui/` invokes.
+    let manager = Arc::new(AircraftStateManager::new());
     let aircraft_snapshot = manager.snapshot_handle();
     let data_source_status = manager.data_source_status_handle();
-    let observer_location: Arc<Mutex<ObserverLocationState>> =
-        Arc::new(Mutex::new(ObserverLocationState::Pending));
+    // `manager` now owns `observer_location` (Story 4.1 -- `app/` needs to
+    // be its sole writer once Settings-driven changes can update it too),
+    // rather than `main.rs` creating and separately threading its own copy.
+    let observer_location = manager.observer_location_handle();
 
     {
         let config = config.clone();
+        let manager = Arc::clone(&manager);
         let observer_location = Arc::clone(&observer_location);
         // Runs on a background thread so a slow/hung location source (an
         // unanswered Geoclue polkit consent prompt, a firewalled GPSD port)
@@ -55,8 +68,6 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    let detection_radius_km = config.detection_radius_km;
-
     eframe::run_native(
         "FlightScope",
         native_options,
@@ -66,7 +77,9 @@ fn main() -> eframe::Result {
                 aircraft_snapshot,
                 observer_location,
                 data_source_status,
-                detection_radius_km,
+                manager,
+                config,
+                config_path,
             )))
         }),
     )
@@ -80,7 +93,7 @@ fn main() -> eframe::Result {
 /// and starts the FR6/FR7 aircraft-fetch loop (Story 1.3) on success.
 fn resolve_and_start_polling(
     config: Config,
-    manager: AircraftStateManager,
+    manager: Arc<AircraftStateManager>,
     observer_location: Arc<Mutex<ObserverLocationState>>,
 ) {
     let sources = build_sources(&config);
@@ -106,11 +119,14 @@ fn resolve_and_start_polling(
             manager.start_polling(
                 provider,
                 cache,
-                location.latitude,
-                location.longitude,
-                config.detection_radius_km,
-                config.refresh_interval_s,
-                config.prediction_mode,
+                LivePollParams {
+                    latitude: location.latitude,
+                    longitude: location.longitude,
+                    observer_altitude_m: location.altitude_m,
+                    radius_km: config.detection_radius_km,
+                    refresh_interval_s: config.refresh_interval_s,
+                    prediction_mode: config.prediction_mode,
+                },
             );
 
             ObserverLocationState::Resolved(location)
