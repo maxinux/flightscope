@@ -255,25 +255,37 @@ impl eframe::App for FlightScopeApp {
                 // live-reload path -- never mutate `self.config` before
                 // routing through `manager`.
                 self.manager.persist_config(&new_config, &self.config_path);
-                let effective_lat = new_config
-                    .location
-                    .as_ref()
-                    .map(|loc| loc.latitude)
-                    .unwrap_or(resolved_lat);
-                let effective_lon = new_config
-                    .location
-                    .as_ref()
-                    .map(|loc| loc.longitude)
-                    .unwrap_or(resolved_lon);
-                let effective_alt_m = new_config.observer_altitude_m.or(resolved_alt_m);
-                self.manager.apply_settings_change(LivePollParams {
-                    latitude: effective_lat,
-                    longitude: effective_lon,
-                    observer_altitude_m: effective_alt_m,
-                    radius_km: new_config.detection_radius_km,
-                    refresh_interval_s: new_config.refresh_interval_s,
-                    prediction_mode: new_config.prediction_mode,
-                });
+                // Review patch: only push the live-reload/observer-location
+                // update when a real position already exists -- otherwise
+                // this would silently pin `observer_location` to
+                // `(0.0, 0.0)` (null island) the moment *any* setting is
+                // changed before FR-4 resolution completes (e.g. toggling
+                // dark mode while Geoclue is still resolving), corrupting
+                // distance/bearing for the rest of the session. The setting
+                // itself still persists via `persist_config` above either
+                // way, so it isn't lost -- it just doesn't reach the
+                // (not-yet-running) polling loop until a location exists.
+                if observer_resolved.is_some() {
+                    let effective_lat = new_config
+                        .location
+                        .as_ref()
+                        .map(|loc| loc.latitude)
+                        .unwrap_or(resolved_lat);
+                    let effective_lon = new_config
+                        .location
+                        .as_ref()
+                        .map(|loc| loc.longitude)
+                        .unwrap_or(resolved_lon);
+                    let effective_alt_m = new_config.observer_altitude_m.or(resolved_alt_m);
+                    self.manager.apply_settings_change(LivePollParams {
+                        latitude: effective_lat,
+                        longitude: effective_lon,
+                        observer_altitude_m: effective_alt_m,
+                        radius_km: new_config.detection_radius_km,
+                        refresh_interval_s: new_config.refresh_interval_s,
+                        prediction_mode: new_config.prediction_mode,
+                    });
+                }
                 self.config = new_config;
             }
         }

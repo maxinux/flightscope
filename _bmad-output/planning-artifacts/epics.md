@@ -129,7 +129,7 @@ FR3: Epic 1 - Aircraft detail pane
 FR4: Epic 1 - Location sourcing with fallback chain
 FR5: Epic 1 - Configurable detection radius
 FR6: Epic 1 - Pluggable provider architecture
-FR7: Epic 1 - MVP data provider (ADS-B Exchange)
+FR7: Epic 1 - MVP data provider (ADS-B Exchange); Epic 5 - completes the fallback provider (OpenSky Network)
 FR8: Epic 3 - Provider failure resilience
 FR9: Epic 3 - Delayed-feed position prediction
 FR10: Epic 3 - Prediction confidence display
@@ -145,6 +145,9 @@ FR19: Epic 3 - Metadata caching
 FR20: Epic 3 - Offline degradation
 FR21: Deferred (v0.2+) - Local SDR provider - not covered in this breakdown
 FR22: Epic 4 - Settings UI
+FR3 (route sub-field): Epic 6 - completes the origin/destination display FR3 always specified but Story 1.3/1.5 could never deliver (no live-position provider carries route data)
+FR19 (airline/airport metadata): Epic 6 - completes the airline/airport caching FR19 always specified but Story 3.3 could never deliver (same root cause as above)
+FR23 (new, epics.md-only -- not in the original prd.md): Epic 6 - FIDS-style top-5 flight board
 
 ## Epic List
 
@@ -163,6 +166,14 @@ Users keep getting a usable, honest picture even when the feed is delayed or a p
 ### Epic 4: Make It Yours
 Users can configure location, radius, provider, refresh rate, units, theme, and prediction mode from one settings surface, with changes taking effect immediately.
 **FRs covered:** FR22
+
+### Epic 5: A Second Set of Eyes
+Users can run FlightScope on OpenSky Network instead of (or as an alternative to) ADS-B Exchange — completing FR7's original "primary + fallback provider" scope that Story 1.3 deferred, and making the Provider selector Story 4.1 added to Settings actually functional (today it's structurally present but inert). OpenSky's free tier is credit-limited (~4000 lookups/day) rather than request-rate-limited like ADS-B Exchange, so the adapter's auth flow, query shape, and default refresh cadence all need to be shaped around that constraint specifically — a distinct concern from Epic 1's original provider work, not a bug fix to it.
+**FRs covered:** FR7 (completes)
+
+### Epic 6: The Big Board
+Users can see a departures-board-style view of the top 5 nearby aircraft with their actual route (where each one is coming from and headed to) — closing a gap the PRD carried from the very start (FR3's own route field, FR19's "airline and airport metadata" caching) but no live-position provider (ADS-B Exchange, OpenSky) has ever been able to fill, since neither carries route data in their position feeds. A new free route-lookup adapter (adsbdb.com, verified live during this epic's creation) supplies it, cached locally so repeat callsigns don't re-query on every sighting. **Scope boundary, disclosed:** this delivers *route* (origin/destination airports), not literal scheduled departure/arrival clock times — no data source this project uses (or was approved for this pass) carries real schedule times; a commercial flight-schedule API was considered and explicitly declined in favor of the free option.
+**FRs covered:** FR3 (route sub-field, completes), FR19 (airline/airport metadata, completes), FR23 (new)
 
 ## Epic 1: See What's Overhead
 
@@ -381,3 +392,98 @@ So that I can tune FlightScope to my situation without editing a config file by 
 **Given** the user enters an invalid value (e.g. malformed coordinates)
 **When** the change is saved
 **Then** inline error text appears under the offending settings-control row in `accent-red`; the rest of the form stays editable (UX-DR9)
+
+## Epic 5: A Second Set of Eyes
+
+Users can run FlightScope on OpenSky Network instead of (or as an alternative to) ADS-B Exchange — completing FR7's original "primary + fallback provider" scope that Story 1.3 deferred, and making the Provider selector Story 4.1 added to Settings actually functional. Provider selection stays **manually chosen, one active at a time, effective on next launch** (a disclosed exception to FR22/Story 4.1's "immediate" rule) — true automatic failover between two simultaneously-live providers would require `AircraftProvider` to become dyn-compatible (`Box<dyn AircraftProvider>`), which Story 3.4 already deferred and this epic does not reopen.
+
+### Story 5.1: OpenSky Network Provider Adapter
+
+As a user without an ADS-B Exchange key (or who wants a lower-commitment alternative),
+I want FlightScope to fetch live aircraft data from OpenSky Network,
+So that I have a working, free data source option.
+
+**Acceptance Criteria:**
+
+**Given** `FLIGHTSCOPE_OPENSKY_API_CLIENT` and `FLIGHTSCOPE_OPENSKY_API_SECRET` are set in the environment
+**When** FlightScope requests aircraft data from OpenSky
+**Then** it authenticates via OpenSky's OAuth2 client-credentials flow, caching and refreshing the bearer token as needed rather than re-authenticating on every fetch
+**And** it queries OpenSky's states endpoint with a bounding box derived from the configured observer coordinates + Detection Radius (OpenSky's API takes a `lamin`/`lomin`/`lamax`/`lomax` bounding box, not a center point + radius — the conversion is this adapter's own responsibility, not `domain/`'s)
+**And** normalizes the response into `NormalizedAircraft` via `adapters/providers/opensky.rs`, implementing the `AircraftProvider` port exactly like `adsb_exchange.rs` does, with no provider-identity branching outside this file (AD-3)
+
+**Given** either `FLIGHTSCOPE_OPENSKY_API_CLIENT` or `FLIGHTSCOPE_OPENSKY_API_SECRET` is unset
+**When** OpenSky is the active provider
+**Then** `fetch` returns `ProviderError::Unavailable` (same precedent `adsb_exchange.rs` sets for a missing key), logged once at construction, not spammed every poll
+
+**Given** OpenSky returns HTTP 429 (daily credit quota exhausted)
+**When** the adapter maps the response
+**Then** it returns `ProviderError::RateLimited`, matching `adsb_exchange.rs`'s existing status-mapping pattern, so Story 3.4's existing provider-failure cache-fallback handles it with no new `app/` logic needed
+
+### Story 5.2: Functional Provider Selection with Rate-Limit-Safe Defaults
+
+As a user,
+I want to actually pick OpenSky or ADS-B Exchange as my active provider from Settings, with a refresh interval that won't blow through OpenSky's daily quota,
+So that switching providers is safe and doesn't require editing the config file by hand.
+
+**Acceptance Criteria:**
+
+**Given** the user selects a Provider in Settings (previously structurally present but inert per Story 4.1's disclosed scope boundary)
+**When** the change is confirmed
+**Then** the config's `provider` field updates and persists (AD-7), taking effect on the **next app launch** — Settings visibly communicates that this one field needs a restart (e.g. inline note under the Provider row), so the "immediate" expectation every other Settings row sets isn't silently broken here
+
+**Given** OpenSky is the active provider (`config.provider == Provider::OpenSky`)
+**When** the user edits the refresh interval in Settings, or a fresh/switched-to config needs a default
+**Then** the valid range is OpenSky's own safe floor — 600–3600s (10–60 min), distinct from ADS-B Exchange's existing 300–3600s range — enforced by the same validated-numeric-row pattern `numeric_row` already uses, via a distinct per-provider minimum this story adds rather than overloading the existing ADS-B Exchange constant
+**And** a config defaulting or switching to OpenSky with a refresh interval below that floor is corrected to OpenSky's own default (900s / 15 min), the same way `Config::sanitized` already recovers an out-of-range value today
+
+**Given** `main.rs` starts polling
+**When** it constructs the active provider
+**Then** it branches once on `config.provider` (`Provider::AdsbExchange => AdsbExchangeSource::new()`, `Provider::OpenSky => OpenSkySource::new()`) before calling `AircraftStateManager::start_polling`, preserving `start_polling`'s existing single-concrete-`P: AircraftProvider` generic signature — no dynamic dispatch introduced
+
+## Epic 6: The Big Board
+
+Users can see a departures-board-style view of the top 5 nearby aircraft with their actual route (where each one is coming from and headed to). Neither ADS-B Exchange nor OpenSky's live-position feeds carry route data — `NormalizedAircraft.origin`/`destination`/`airline` have been `None` for every aircraft since Story 1.3, by disclosed design, because the PRD always anticipated a separate route/registry lookup enrichment source (FR3's own route field, FR19's "airline and airport metadata" caching) that no story ever built. This epic closes that gap with a new free route-lookup adapter (`adsbdb.com`, verified live against the real API during this epic's creation — `GET https://api.adsbdb.com/v0/callsign/{callsign}`, no auth), locally cached so a repeat callsign sighting doesn't re-query on every poll cycle. **Scope boundary, disclosed:** this delivers *route* (origin/destination airports), not literal scheduled departure/arrival clock times — no data source this project uses carries real schedule times; a commercial flight-schedule API (e.g. FlightAware AeroAPI) was considered and explicitly declined for this pass in favor of the free option.
+
+### Story 6.1: Route Lookup Adapter + Local Route Cache
+
+As a user,
+I want FlightScope to know where a nearby aircraft is coming from and going to,
+So that its route can be shown on the FIDS display.
+
+**Acceptance Criteria:**
+
+**Given** a valid callsign
+**When** FlightScope looks up its route
+**Then** it queries `adsbdb.com`'s callsign endpoint (`GET https://api.adsbdb.com/v0/callsign/{callsign}`, no authentication required) via a new `RouteLookup` port + `AdsbdbSource` adapter (`adapters/route/adsbdb.rs`), normalizing the response into a new `ports::Route` type (origin/destination airport name + ICAO + IATA code, airline name) — no provider-identity branching outside this file (AD-3)
+
+**Given** an unrouted or unknown callsign
+**When** the lookup returns HTTP 404 (`adsbdb.com`'s documented "unknown callsign" response)
+**Then** it returns `RouteLookupError::NotFound`, not a hard failure — a large fraction of real-world callsigns (GA, military, some cargo) genuinely have no route on record; this is a common, expected outcome the caller must handle gracefully, not an error condition
+
+**Given** a callsign whose route was already looked up recently
+**When** it's looked up again
+**Then** the result is served from a new local SQLite cache (`RouteCache` port, implemented alongside the existing `Cache` port on `SqliteCache` via a new `route_cache` table keyed by callsign) rather than re-querying `adsbdb.com` — routes for a scheduled-airline callsign rarely change flight-to-flight, so a multi-day cache lifetime is appropriate, a deliberately different shape/purpose than the aircraft-position `Cache`'s own latest-snapshot semantics (AD-6), not a repurposing of it
+
+### Story 6.2: FIDS Top-5 Flight Board
+
+As a user,
+I want a departures-board-style view of the top 5 nearby aircraft with their routes,
+So that I can see at a glance what's overhead and where each one is coming from and going to.
+
+**Acceptance Criteria:**
+
+**Given** aircraft data is available (Epic 1)
+**When** the user switches to the new FIDS view via the view switcher (alongside List/Compass)
+**Then** the top 5 aircraft by Visibility Score (FR2's existing sole sort key — the same ranking Main List already uses) render as departures-board-style rows
+
+**Given** a displayed aircraft's route hasn't been looked up yet, or its cache entry has expired
+**When** `app/` processes a poll cycle
+**Then** it looks up (and caches, via Story 6.1) that aircraft's route for exactly the current top-5 set — not the full visible aircraft list — keeping route-lookup traffic proportionate to what's actually displayed, not the entire Detection Radius
+
+**Given** a route lookup is still pending, unavailable, or came back `NotFound`
+**When** the FIDS row renders
+**Then** it shows the aircraft's already-known fields (callsign, type, distance, bearing) with the route fields as a factual placeholder ("—" / "Route unknown") rather than blocking the row or fabricating a route
+
+**Given** this epic's disclosed scope boundary
+**When** the FIDS row renders
+**Then** it shows origin/destination airports (from Story 6.1), not literal scheduled departure/arrival clock times — no data source in this project provides real schedule times

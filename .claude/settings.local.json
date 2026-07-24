@@ -122,7 +122,21 @@
       "Bash(grep -n \"future \\\\`CacheError\\\\`\\\\|CacheError\" /home/maxinux/Development/Flightscope/src/ports/mod.rs)",
       "Bash(awk '/^diff --git a\\\\/Cargo.lock/{skip=1} /^diff --git a\\\\/[^C]/{skip=0} !skip')",
       "Bash(grep -n \"upsert_aircraft\\\\|snapshot\\\\s*$\\\\|\\\\.lock\\(\\)\\\\|transaction\\\\|execute_batch\" /home/maxinux/Development/Flightscope/src/app/mod.rs)",
-      "Bash(awk '/^### Story 3.4:/{flag=1} /^### Story 3.5:/{flag=0} flag' _bmad-output/planning-artifacts/epics.md)"
+      "Bash(awk '/^### Story 3.4:/{flag=1} /^### Story 3.5:/{flag=0} flag' _bmad-output/planning-artifacts/epics.md)",
+      "Bash(unset FLIGHTSCOPE_ADSBX_API_KEY)",
+      "Bash(XDG_CONFIG_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdg-config XDG_CACHE_HOME=/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/xdg-cache RUST_LOG=debug timeout 8 ./target/release/flightscope)",
+      "Bash(echo \"FMT_EXIT=$?\")",
+      "Bash(pkill -f target/release/flightscope)",
+      "Bash(grep -E \"^\\(xdg-cache|xdg-config|visual-run.log\\)$\")",
+      "Bash(grep -n \"name = \\\\\"egui\\\\\"\" -A 2 /home/maxinux/Development/Flightscope/Cargo.lock *)",
+      "Bash(git status *)",
+      "Bash(grep -n \"0.0,$\" /home/maxinux/Development/Flightscope/src/app/mod.rs)",
+      "Bash(grep -c \"PredictionMode::Off,$\\\\|PredictionMode::Estimated,$\" /home/maxinux/Development/Flightscope/src/app/mod.rs)",
+      "Bash(grep -n \"render\\(\\\\s*$\" /home/maxinux/Development/Flightscope/src/ui/main_list.rs)",
+      "Bash(rustc --edition 2024 -L target/debug/deps --extern flightscope=target/debug/libflightscope.rlib /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/check_save.rs -o /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/check_save)",
+      "Bash(/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/check_save /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/config.toml)",
+      "Bash(bash -ic ' *)",
+      "Bash(echo \"---FMT EXIT: $?---\")"
     ]
   }
 }

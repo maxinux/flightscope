@@ -6,3 +6,4 @@
 pub mod cache;
 pub mod location;
 pub mod providers;
+pub mod route;

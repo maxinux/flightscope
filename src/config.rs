@@ -25,9 +25,46 @@ const DEFAULT_RADIUS_KM: f64 = 50.0;
 /// oversight -- see Story 1.3's Review Findings.
 const DEFAULT_REFRESH_INTERVAL_S: f64 = 300.0;
 /// `pub` (Epic 4, Story 4.1) -- `ui/settings.rs`'s inline validation reuses
-/// these directly rather than duplicating the bounds.
+/// these directly rather than duplicating the bounds. These are ADS-B
+/// Exchange's own bounds specifically (Epic 5, Story 5.2) -- kept under
+/// their original names since existing call sites already reference them
+/// directly by name; `MAX_REFRESH_INTERVAL_S` is shared with every other
+/// provider (only the floor and default differ per provider so far).
 pub const MIN_REFRESH_INTERVAL_S: f64 = 300.0;
 pub const MAX_REFRESH_INTERVAL_S: f64 = 3600.0;
+/// OpenSky's free tier allows ~4000 API credits/day (Epic 5) -- a much
+/// stricter floor than ADS-B Exchange's, to keep continuous polling at a
+/// *typical* detection radius safely under quota (900s / 15min default
+/// keeps request *count* far under the daily cap). This is a floor on
+/// polling frequency, not a guarantee against exhausting the quota by
+/// itself -- OpenSky's actual credit cost per request also scales with
+/// query area (its own docs describe this), and `detection_radius_km` has
+/// no configured upper bound (see `ui/settings.rs::validate_radius`), so an
+/// unusually large custom radius can still burn credits faster than this
+/// interval alone implies.
+pub const OPENSKY_MIN_REFRESH_INTERVAL_S: f64 = 600.0;
+pub const OPENSKY_DEFAULT_REFRESH_INTERVAL_S: f64 = 900.0;
+
+/// The minimum valid `refresh_interval_s` for `provider` (Epic 5, Story
+/// 5.2) -- `MAX_REFRESH_INTERVAL_S` stays shared across providers, only the
+/// floor differs.
+pub fn min_refresh_interval_s(provider: Provider) -> f64 {
+    match provider {
+        Provider::AdsbExchange => MIN_REFRESH_INTERVAL_S,
+        Provider::OpenSky => OPENSKY_MIN_REFRESH_INTERVAL_S,
+    }
+}
+
+/// The default `refresh_interval_s` for `provider` (Epic 5, Story 5.2) --
+/// used by `Config::sanitized` when recovering an out-of-range value, and
+/// by `ui/settings.rs` when a Settings-driven provider switch needs to
+/// correct a now-invalid interval.
+pub fn default_refresh_interval_s(provider: Provider) -> f64 {
+    match provider {
+        Provider::AdsbExchange => DEFAULT_REFRESH_INTERVAL_S,
+        Provider::OpenSky => OPENSKY_DEFAULT_REFRESH_INTERVAL_S,
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ManualLocation {
@@ -60,16 +97,21 @@ pub enum Units {
     Metric,
 }
 
-/// Which `AircraftProvider` is active. Exactly one variant exists today
-/// (`AdsbExchangeSource` is the only implementation in this codebase) --
-/// selecting it is a no-op; this exists so the Settings row and persisted
-/// config shape are ready for a second provider (FR-21) without another
-/// schema migration. See Epic 4 Story 4.1's Dev Notes for why live
-/// provider hot-swap is out of scope this story.
+/// Which `AircraftProvider` is active. Selecting a provider takes effect on
+/// the *next app launch*, not live (Epic 5, Story 5.2 Dev Notes) -- live
+/// provider hot-swap would require `AircraftProvider` to become
+/// dyn-compatible, a change this project has repeatedly evaluated and
+/// deferred (Story 3.4, Story 5.2). `"opensky"` matches
+/// `OpenSkySource::name()`'s own `"opensky"` string exactly (Story 5.1).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     AdsbExchange,
+    // `snake_case` alone would produce "open_sky" -- overridden per-variant
+    // to match `OpenSkySource::name()`'s own `"opensky"` string exactly
+    // (Story 5.1).
+    #[serde(rename = "opensky")]
+    OpenSky,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -104,7 +146,10 @@ impl Default for Config {
             // disruptive choice since altitude/speed are already always
             // ft/kt today (see this field's own doc comment).
             units: Units::Imperial,
-            // The only real option -- see `Provider`'s own doc comment.
+            // ADS-B Exchange has the lower refresh-interval floor (300s vs
+            // OpenSky's 600s) and was this project's original v0.1
+            // provider (Story 1.3) -- the less restrictive, already-proven
+            // default.
             provider: Provider::AdsbExchange,
         }
     }
@@ -142,10 +187,11 @@ impl std::fmt::Display for ConfigError {
             ConfigError::InvalidRadius { radius, .. } => {
                 write!(f, "detection_radius_km must be positive, got {radius}")
             }
-            ConfigError::InvalidRefreshInterval { interval, .. } => {
+            ConfigError::InvalidRefreshInterval { interval, partial } => {
                 write!(
                     f,
-                    "refresh_interval_s must be within {MIN_REFRESH_INTERVAL_S}..={MAX_REFRESH_INTERVAL_S}, got {interval}"
+                    "refresh_interval_s must be within {}..={MAX_REFRESH_INTERVAL_S}, got {interval}",
+                    min_refresh_interval_s(partial.provider)
                 )
             }
             ConfigError::Serialize(e) => write!(f, "config serialize error: {e}"),
@@ -174,8 +220,10 @@ impl Config {
     /// not an error -- it means "use defaults" (AD-7: read once, missing ==
     /// first run). An invalid `detection_radius_km` (<= 0, or NaN -- IEEE754
     /// makes `NaN <= 0.0` false, so it needs its own check) or an out-of-range
-    /// `refresh_interval_s` (outside `MIN_REFRESH_INTERVAL_S..=MAX_REFRESH_INTERVAL_S`,
-    /// or NaN) IS an error, not silently clamped.
+    /// `refresh_interval_s` (outside `min_refresh_interval_s(config.provider)..=
+    /// MAX_REFRESH_INTERVAL_S`, or NaN -- Epic 5, Story 5.2: the floor is
+    /// provider-specific, OpenSky's is stricter than ADS-B Exchange's) IS an
+    /// error, not silently clamped.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
         let config = match std::fs::read_to_string(path) {
             Ok(raw) => toml::from_str::<Config>(&raw).map_err(ConfigError::Parse)?,
@@ -192,7 +240,7 @@ impl Config {
         }
 
         if config.refresh_interval_s.is_nan()
-            || config.refresh_interval_s < MIN_REFRESH_INTERVAL_S
+            || config.refresh_interval_s < min_refresh_interval_s(config.provider)
             || config.refresh_interval_s > MAX_REFRESH_INTERVAL_S
         {
             let interval = config.refresh_interval_s;
@@ -229,10 +277,10 @@ impl Config {
             self.detection_radius_km = Self::default().detection_radius_km;
         }
         if self.refresh_interval_s.is_nan()
-            || self.refresh_interval_s < MIN_REFRESH_INTERVAL_S
+            || self.refresh_interval_s < min_refresh_interval_s(self.provider)
             || self.refresh_interval_s > MAX_REFRESH_INTERVAL_S
         {
-            self.refresh_interval_s = Self::default().refresh_interval_s;
+            self.refresh_interval_s = default_refresh_interval_s(self.provider);
         }
         self
     }
@@ -481,6 +529,115 @@ mod tests {
     }
 
     #[test]
+    fn provider_opensky_parses() {
+        // refresh_interval_s must be explicit here: the omitted-field
+        // default (300.0, ADS-B Exchange's own default) is below OpenSky's
+        // 600s floor, which would otherwise fail this config for an
+        // unrelated reason (covered separately below).
+        let f = write_temp_toml("provider = \"opensky\"\nrefresh_interval_s = 900.0\n");
+        let config = Config::load(f.path()).expect("valid provider should parse");
+        assert_eq!(config.provider, Provider::OpenSky);
+    }
+
+    #[test]
+    fn provider_opensky_with_the_omitted_field_default_refresh_interval_is_rejected() {
+        // The struct-level default refresh_interval_s (300s, ADS-B
+        // Exchange's own) is below OpenSky's 600s floor -- a bare
+        // `provider = "opensky"` with nothing else specified is correctly
+        // an error, not silently accepted with a mismatched default.
+        // `main::load_config_or_default`'s `sanitized()` fallback recovers
+        // this to OpenSky's own 900s default at the call site.
+        let f = write_temp_toml("provider = \"opensky\"\n");
+        let err = Config::load(f.path()).expect_err("omitted-field default is invalid for OpenSky");
+        assert!(matches!(err, ConfigError::InvalidRefreshInterval { .. }));
+    }
+
+    #[test]
+    fn min_refresh_interval_s_differs_per_provider() {
+        assert_eq!(
+            min_refresh_interval_s(Provider::AdsbExchange),
+            MIN_REFRESH_INTERVAL_S
+        );
+        assert_eq!(
+            min_refresh_interval_s(Provider::OpenSky),
+            OPENSKY_MIN_REFRESH_INTERVAL_S
+        );
+    }
+
+    #[test]
+    fn default_refresh_interval_s_differs_per_provider() {
+        assert_eq!(
+            default_refresh_interval_s(Provider::AdsbExchange),
+            DEFAULT_REFRESH_INTERVAL_S
+        );
+        assert_eq!(
+            default_refresh_interval_s(Provider::OpenSky),
+            OPENSKY_DEFAULT_REFRESH_INTERVAL_S
+        );
+    }
+
+    #[test]
+    fn refresh_interval_below_the_opensky_floor_is_rejected_for_opensky() {
+        let f = write_temp_toml("provider = \"opensky\"\nrefresh_interval_s = 300.0\n");
+        let err =
+            Config::load(f.path()).expect_err("300s is below OpenSky's 600s floor, should error");
+        assert!(matches!(
+            err,
+            ConfigError::InvalidRefreshInterval { interval, .. } if interval == 300.0
+        ));
+    }
+
+    #[test]
+    fn refresh_interval_at_the_opensky_floor_is_accepted_for_opensky() {
+        let f = write_temp_toml("provider = \"opensky\"\nrefresh_interval_s = 600.0\n");
+        let config = Config::load(f.path()).expect("600s is exactly OpenSky's floor");
+        assert_eq!(config.refresh_interval_s, 600.0);
+    }
+
+    #[test]
+    fn refresh_interval_below_the_opensky_floor_is_still_accepted_for_adsb_exchange() {
+        let f = write_temp_toml("provider = \"adsb_exchange\"\nrefresh_interval_s = 300.0\n");
+        let config = Config::load(f.path()).expect("300s is valid for ADS-B Exchange");
+        assert_eq!(config.refresh_interval_s, 300.0);
+    }
+
+    #[test]
+    fn sanitized_corrects_an_out_of_range_opensky_interval_to_the_opensky_default() {
+        let config = Config {
+            provider: Provider::OpenSky,
+            refresh_interval_s: 300.0,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(
+            config.refresh_interval_s,
+            OPENSKY_DEFAULT_REFRESH_INTERVAL_S
+        );
+    }
+
+    #[test]
+    fn sanitized_leaves_a_valid_opensky_interval_untouched() {
+        let config = Config {
+            provider: Provider::OpenSky,
+            refresh_interval_s: 1200.0,
+            ..Config::default()
+        }
+        .sanitized();
+        assert_eq!(config.refresh_interval_s, 1200.0);
+    }
+
+    #[test]
+    fn invalid_refresh_interval_display_reports_the_opensky_range_for_opensky() {
+        let f = write_temp_toml("provider = \"opensky\"\nrefresh_interval_s = 300.0\n");
+        let err = Config::load(f.path()).expect_err("should error");
+        let message = err.to_string();
+        assert!(
+            message.contains(&OPENSKY_MIN_REFRESH_INTERVAL_S.to_string()),
+            "expected message to report the OpenSky floor, got: {message}"
+        );
+    }
+
+    #[test]
     fn invalid_provider_is_a_parse_error() {
         let f = write_temp_toml("provider = \"banana\"\n");
         let err = Config::load(f.path()).expect_err("invalid provider should error");
@@ -525,6 +682,52 @@ mod tests {
         config
             .save(&path)
             .expect("save should succeed, creating the parent dir");
+        let loaded = Config::load(&path).expect("saved config should load back");
+        assert_eq!(loaded, config);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn opensky_provider_round_trips_through_save_and_load() {
+        // Review patch: the existing round-trip test above only ever
+        // constructs `Provider::AdsbExchange`, so `Provider::OpenSky`'s
+        // `Serialize` direction (does it actually emit `"opensky"`, not
+        // just parse it back from a hand-written string?) was never
+        // exercised by any test -- this is the real `Config::save` ->
+        // `Config::load` path `AircraftStateManager::persist_config` uses
+        // in production.
+        let dir = std::env::temp_dir().join(format!(
+            "flightscope-test-config-opensky-savedir-{}-{}",
+            std::process::id(),
+            {
+                static COUNTER: AtomicU32 = AtomicU32::new(0);
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            }
+        ));
+        let path = dir.join("config.toml");
+
+        let config = Config {
+            provider: Provider::OpenSky,
+            refresh_interval_s: OPENSKY_DEFAULT_REFRESH_INTERVAL_S,
+            ..Config::default()
+        };
+
+        config
+            .save(&path)
+            .expect("save should succeed, creating the parent dir");
+
+        // Asserts the raw serialized form specifically, not just that
+        // round-tripping happens to be symmetric -- proves `Serialize`
+        // actually emits the exact `"opensky"` string `OpenSkySource::name()`
+        // expects, not `"open_sky"` (what plain `snake_case` alone would
+        // have produced) or anything else.
+        let raw = std::fs::read_to_string(&path).expect("saved file should be readable");
+        assert!(
+            raw.contains("provider = \"opensky\""),
+            "expected serialized TOML to contain provider = \"opensky\", got:\n{raw}"
+        );
+
         let loaded = Config::load(&path).expect("saved config should load back");
         assert_eq!(loaded, config);
 

@@ -256,10 +256,17 @@ impl AircraftStateManager {
     /// two can never be observed out of sync with each other (same atomic
     /// paired-lock discipline `snapshot`/`data_source_status` already use,
     /// Story 3.4/3.5's own code-review-fixed precedent). This does **not**
-    /// re-run the FR-4 location fallback chain -- the user is explicitly
-    /// overriding the observer position via Settings, exactly as if
-    /// they'd put `[location]` in the TOML file to begin with, just
-    /// without restarting.
+    /// re-run the FR-4 location fallback chain -- `params.latitude`/
+    /// `longitude` become the new observer position exactly as if they'd
+    /// been put in the TOML file to begin with, just without restarting.
+    ///
+    /// Review patch: callers must only invoke this when a real observer
+    /// position already exists (i.e. FR-4 resolution has already
+    /// completed) -- `params` always overwrites `observer_location`
+    /// unconditionally, so calling this with a placeholder/unresolved
+    /// position (e.g. from a Settings commit that doesn't touch location
+    /// at all) would silently pin the observer to that placeholder. The
+    /// one production call site (`ui/mod.rs`) guards on this already.
     pub fn apply_settings_change(&self, params: LivePollParams) {
         let mut poll_guard = self
             .live_poll_params
@@ -360,28 +367,25 @@ impl AircraftStateManager {
                             let params = *live_poll_params
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-                            // `tokio::time::interval`'s period is fixed at
-                            // construction -- a changed `refresh_interval_s`
-                            // needs a freshly built `Interval`, not just a
-                            // value swap. `interval_at` (not `interval`) so
-                            // the new interval's first tick fires exactly
-                            // one new-period from *now*, avoiding
-                            // `interval`'s own immediate-first-tick
-                            // behavior causing an unwanted extra fetch
-                            // right after the change.
-                            if params.refresh_interval_s != current_refresh_interval_s {
-                                current_refresh_interval_s = params.refresh_interval_s;
-                                let period = Duration::from_secs_f64(current_refresh_interval_s);
-                                interval = tokio::time::interval_at(
-                                    tokio::time::Instant::now() + period,
-                                    period,
-                                );
-                            }
-                            // Reschedule, don't fetch this iteration -- a
-                            // settings change alone isn't a fetch trigger,
-                            // only the interval firing is (lat/lon/radius/
-                            // prediction_mode changes are picked up on
-                            // whichever tick fires next, same as always).
+                            current_refresh_interval_s = params.refresh_interval_s;
+                            // Review patch: rebuild the interval to fire
+                            // *immediately* on every settings change, not
+                            // only when `refresh_interval_s` itself changed
+                            // -- AC #2 requires a lat/lon/radius/
+                            // prediction_mode-only change to "take effect
+                            // immediately," not wait out however much of
+                            // the *current* (possibly up to
+                            // MAX_REFRESH_INTERVAL_S-long) interval was
+                            // already in flight. `interval_at(now, period)`
+                            // (not `interval`, whose own construction would
+                            // fire *its* first tick immediately too, but
+                            // less explicitly) so the very next loop
+                            // iteration's `interval.tick()` resolves right
+                            // away and performs a real fetch with the
+                            // freshly-read `params` below.
+                            let period = Duration::from_secs_f64(current_refresh_interval_s);
+                            interval =
+                                tokio::time::interval_at(tokio::time::Instant::now(), period);
                             continue;
                         }
                     }
@@ -1390,5 +1394,54 @@ mod tests {
             ),
             "a shortened refresh interval should produce a second fetch well within 2s, not wait out the original 30s period"
         );
+    }
+
+    #[test]
+    fn apply_settings_change_takes_effect_immediately_even_when_refresh_interval_is_unchanged() {
+        // Review patch: a lat/lon/radius/prediction_mode-only change (the
+        // refresh interval stays the same) must also produce an immediate
+        // fetch, not wait out however much of the *current*, long-running
+        // interval is already in flight -- AC #2's "takes effect
+        // immediately" applies to every live-reload-relevant field, not
+        // just refresh_interval_s.
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = ArgRecordingProvider {
+            calls: Arc::clone(&calls),
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            LivePollParams {
+                latitude: 1.0,
+                longitude: 2.0,
+                observer_altitude_m: None,
+                radius_km: 10.0,
+                refresh_interval_s: 30.0,
+                prediction_mode: PredictionMode::Off,
+            },
+        );
+
+        assert!(
+            wait_until(|| !calls.lock().unwrap().is_empty(), Duration::from_secs(2)),
+            "first fetch should happen quickly (a fresh interval's first tick fires immediately)"
+        );
+
+        // Same 30s refresh_interval_s -- only the coordinates change.
+        manager.apply_settings_change(LivePollParams {
+            latitude: 9.0,
+            longitude: 10.0,
+            observer_altitude_m: None,
+            radius_km: 10.0,
+            refresh_interval_s: 30.0,
+            prediction_mode: PredictionMode::Off,
+        });
+
+        assert!(
+            wait_until(|| calls.lock().unwrap().len() >= 2, Duration::from_secs(2)),
+            "a lat/lon-only change should produce a second fetch well within 2s, not wait out the original 30s period"
+        );
+        let last_call = *calls.lock().unwrap().last().unwrap();
+        assert_eq!(last_call, (9.0, 10.0, 10.0));
     }
 }

@@ -469,6 +469,83 @@ pub fn ft_to_m(ft: f64) -> f64 {
     ft * 0.3048
 }
 
+/// Converts meters to feet -- the inverse of `ft_to_m`, needed by
+/// `ui/settings.rs`'s observer-altitude row (Epic 4, review patch):
+/// `Config.observer_altitude_m` is stored in meters regardless of the
+/// `Units` setting, so displaying/editing it in feet under Imperial needs
+/// this direction too, unlike aircraft altitude (already stored in feet).
+pub fn m_to_ft(m: f64) -> f64 {
+    m / 0.3048
+}
+
+/// Converts meters/second to knots (Epic 5, Story 5.1's OpenSky adapter --
+/// OpenSky reports `velocity` in m/s, unlike ADS-B Exchange's already-knots
+/// `gs` field). 1 m/s = 1.943_844 kt exactly (the international knot
+/// definition: 1 kt = 0.514444 m/s). Genuinely provider-independent unit
+/// conversion, not OpenSky-specific parsing, so it lives here alongside
+/// `km_to_mi`/`ft_to_m`/`m_to_ft` rather than duplicated inline in
+/// `adapters/providers/opensky.rs` (architecture AD-1's explicit exception
+/// for shared unit-conversion helpers).
+pub fn mps_to_kt(mps: f64) -> f64 {
+    mps * 1.943_844
+}
+
+/// Converts meters/second to feet/minute (Epic 5, Story 5.1's OpenSky
+/// adapter -- OpenSky reports `vertical_rate` in m/s, unlike ADS-B
+/// Exchange's already-fpm `baro_rate`/`geom_rate` fields). Derived from
+/// `m_to_ft` per second times 60 seconds/minute, not a separately
+/// hand-typed constant, so this can't drift from `m_to_ft`'s own conversion
+/// factor.
+pub fn mps_to_fpm(mps: f64) -> f64 {
+    m_to_ft(mps) * 60.0
+}
+
+/// A simple flat-approximation bounding box `(lamin, lomin, lamax, lomax)`
+/// guaranteed to *contain* the circle of radius `radius_km` around
+/// `(observer_lat, observer_lon)` -- not an exact geodesic shape (Epic 5,
+/// Story 5.1's OpenSky adapter needs this for the `states/all` endpoint's
+/// bounding-box query params, which use exactly these names/order). A
+/// degree of latitude is ~111.32 km everywhere; a degree of longitude
+/// shrinks by `cos(latitude)` moving away from the equator, so `dlon` is
+/// derived from `dlat` divided by that cosine. The cosine is floored at a
+/// small epsilon before dividing -- near the poles it approaches zero,
+/// which would otherwise blow `dlon` up to a huge or infinite value (the
+/// same "guard the denominator before it misbehaves" discipline
+/// `distance_km`'s `asin` clamp already established elsewhere in this file).
+///
+/// A non-positive or non-finite `radius_km` is treated as `0.0` (collapsing
+/// to the observer's own point) rather than propagating a negative/NaN box.
+/// The output is clamped to valid latitude (`[-90, 90]`)/longitude
+/// (`[-180, 180]`) ranges -- a large `radius_km` near a pole would otherwise
+/// produce an invalid `lamax > 90`. This clamp does **not** handle
+/// antimeridian wraparound (a box near longitude ±180 is clipped, not
+/// wrapped) -- a disclosed simplification, not full geodesic correctness.
+pub fn bounding_box_km(
+    observer_lat: f64,
+    observer_lon: f64,
+    radius_km: f64,
+) -> (f64, f64, f64, f64) {
+    const KM_PER_DEGREE_LAT: f64 = 111.32;
+    const MIN_COS_LAT: f64 = 1e-6;
+
+    let radius_km = if radius_km.is_finite() {
+        radius_km.max(0.0)
+    } else {
+        0.0
+    };
+
+    let dlat = radius_km / KM_PER_DEGREE_LAT;
+    let cos_lat = observer_lat.to_radians().cos().abs().max(MIN_COS_LAT);
+    let dlon = radius_km / (KM_PER_DEGREE_LAT * cos_lat);
+
+    (
+        (observer_lat - dlat).clamp(-90.0, 90.0),
+        (observer_lon - dlon).clamp(-180.0, 180.0),
+        (observer_lat + dlat).clamp(-90.0, 90.0),
+        (observer_lon + dlon).clamp(-180.0, 180.0),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,5 +1027,117 @@ mod tests {
         assert!((ft_to_m(1.0) - 0.3048).abs() < 1e-9);
         assert!((ft_to_m(0.0) - 0.0).abs() < 1e-9);
         assert!((ft_to_m(10_000.0) - 3048.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn m_to_ft_converts_known_values() {
+        assert!((m_to_ft(0.3048) - 1.0).abs() < 1e-9);
+        assert!((m_to_ft(0.0) - 0.0).abs() < 1e-9);
+        assert!((m_to_ft(3048.0) - 10_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn m_to_ft_and_ft_to_m_round_trip() {
+        for ft in [0.0, 1.0, 1600.0, 35_000.0] {
+            assert!((m_to_ft(ft_to_m(ft)) - ft).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn mps_to_kt_converts_known_values() {
+        assert!((mps_to_kt(1.0) - 1.943_844).abs() < 1e-6);
+        assert!((mps_to_kt(0.0) - 0.0).abs() < 1e-9);
+        assert!((mps_to_kt(100.0) - 194.3844).abs() < 1e-4);
+    }
+
+    #[test]
+    fn mps_to_fpm_converts_known_values() {
+        // 1 m/s = 60 m/min = 60 * m_to_ft(1.0) ft/min.
+        assert!((mps_to_fpm(1.0) - 196.850_4).abs() < 1e-3);
+        assert!((mps_to_fpm(0.0) - 0.0).abs() < 1e-9);
+        assert!((mps_to_fpm(-5.0) - (-984.252)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn bounding_box_km_contains_every_point_within_the_radius_per_independent_haversine_check() {
+        let observer_lat = 39.7392;
+        let observer_lon = -104.9903;
+        let radius_km = 50.0;
+        let (lamin, lomin, lamax, lomax) = bounding_box_km(observer_lat, observer_lon, radius_km);
+
+        // A grid of candidate points around the observer, independently
+        // distance-checked via `distance_km` (haversine) -- genuinely
+        // different math from the flat degrees-approximation
+        // `bounding_box_km` itself uses, unlike re-deriving the same
+        // formula the implementation uses (which would let a shared bug
+        // in that formula go undetected). Every point verified to be
+        // within `radius_km` by that independent check must fall inside
+        // the returned box.
+        let mut checked_at_least_one_point_within_radius = false;
+        for dlat_deg in [-1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0] {
+            for dlon_deg in [-1.0, -0.5, -0.1, 0.0, 0.1, 0.5, 1.0] {
+                let point_lat = observer_lat + dlat_deg;
+                let point_lon = observer_lon + dlon_deg;
+                let actual_distance = distance_km(observer_lat, observer_lon, point_lat, point_lon);
+                if actual_distance <= radius_km {
+                    checked_at_least_one_point_within_radius = true;
+                    assert!(
+                        (lamin..=lamax).contains(&point_lat),
+                        "point ({point_lat}, {point_lon}), {actual_distance:.2}km away, should be within the box's latitude range [{lamin}, {lamax}]"
+                    );
+                    assert!(
+                        (lomin..=lomax).contains(&point_lon),
+                        "point ({point_lat}, {point_lon}), {actual_distance:.2}km away, should be within the box's longitude range [{lomin}, {lomax}]"
+                    );
+                }
+            }
+        }
+        assert!(
+            checked_at_least_one_point_within_radius,
+            "test grid should include at least one point actually within radius_km"
+        );
+    }
+
+    #[test]
+    fn bounding_box_km_near_the_pole_clamps_latitude_to_valid_range() {
+        let (lamin, lomin, lamax, lomax) = bounding_box_km(89.9, 0.0, 50.0);
+        assert!(!lamin.is_nan() && !lomin.is_nan() && !lamax.is_nan() && !lomax.is_nan());
+        assert!(lamin.is_finite() && lomin.is_finite() && lamax.is_finite() && lomax.is_finite());
+        // Unclamped this would be ~90.35 -- an invalid latitude.
+        assert!(lamax <= 90.0, "got lamax={lamax}");
+        assert!(lamin >= -90.0, "got lamin={lamin}");
+    }
+
+    #[test]
+    fn bounding_box_km_near_the_antimeridian_clamps_longitude_to_valid_range() {
+        let (_, lomin, _, lomax) = bounding_box_km(0.0, 179.9, 50.0);
+        assert!(lomax <= 180.0, "got lomax={lomax}");
+        assert!(lomin >= -180.0, "got lomin={lomin}");
+    }
+
+    #[test]
+    fn bounding_box_km_zero_radius_collapses_to_the_observer_point() {
+        let (lamin, lomin, lamax, lomax) = bounding_box_km(10.0, 20.0, 0.0);
+        assert!((lamin - 10.0).abs() < 1e-9);
+        assert!((lamax - 10.0).abs() < 1e-9);
+        assert!((lomin - 20.0).abs() < 1e-9);
+        assert!((lomax - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bounding_box_km_negative_radius_does_not_invert_the_box() {
+        let (lamin, lomin, lamax, lomax) = bounding_box_km(10.0, 20.0, -50.0);
+        // Treated as radius 0.0 -- collapses to the observer point rather
+        // than producing lamin > lamax.
+        assert!(lamin <= lamax, "got lamin={lamin}, lamax={lamax}");
+        assert!(lomin <= lomax, "got lomin={lomin}, lomax={lomax}");
+        assert!((lamin - 10.0).abs() < 1e-9);
+        assert!((lomin - 20.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn bounding_box_km_nan_radius_does_not_produce_a_nan_box() {
+        let (lamin, lomin, lamax, lomax) = bounding_box_km(10.0, 20.0, f64::NAN);
+        assert!(!lamin.is_nan() && !lomin.is_nan() && !lamax.is_nan() && !lomax.is_nan());
     }
 }

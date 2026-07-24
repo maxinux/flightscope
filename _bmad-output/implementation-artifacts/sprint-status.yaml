@@ -41,7 +41,7 @@
 # - Retrospective appends its action items to action_items; sprint-status surfaces open ones
 
 generated: 2026-07-21
-last_updated: 2026-07-23
+last_updated: 2026-07-24
 project: FlightScope
 project_key: NOKEY
 tracking_system: file-system
@@ -70,5 +70,15 @@ development_status:
   epic-3-retrospective: optional
 
   epic-4: in-progress
-  4-1-settings-surface-live-configuration: review
+  4-1-settings-surface-live-configuration: done
   epic-4-retrospective: optional
+
+  epic-5: in-progress
+  5-1-opensky-network-provider-adapter: done
+  5-2-functional-provider-selection-with-rate-limit-safe-defaults: done
+  epic-5-retrospective: optional
+
+  epic-6: in-progress
+  6-1-route-lookup-adapter-local-route-cache: review
+  6-2-fids-top-5-flight-board: backlog
+  epic-6-retrospective: optional

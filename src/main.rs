@@ -8,10 +8,11 @@ use flightscope::adapters::location::{
     geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
 };
 use flightscope::adapters::providers::adsb_exchange::AdsbExchangeSource;
+use flightscope::adapters::providers::opensky::OpenSkySource;
 use flightscope::app::{
     AircraftStateManager, LivePollParams, ObserverLocationState, resolve_location,
 };
-use flightscope::config::{Config, ConfigError, default_config_path};
+use flightscope::config::{Config, ConfigError, Provider, default_config_path};
 use flightscope::ports::{Location, LocationSource};
 
 fn main() -> eframe::Result {
@@ -115,19 +116,29 @@ fn resolve_and_start_polling(
                 }
             };
 
-            let provider = AdsbExchangeSource::new();
-            manager.start_polling(
-                provider,
-                cache,
-                LivePollParams {
-                    latitude: location.latitude,
-                    longitude: location.longitude,
-                    observer_altitude_m: location.altitude_m,
-                    radius_km: config.detection_radius_km,
-                    refresh_interval_s: config.refresh_interval_s,
-                    prediction_mode: config.prediction_mode,
-                },
-            );
+            let params = LivePollParams {
+                latitude: location.latitude,
+                longitude: location.longitude,
+                observer_altitude_m: location.altitude_m,
+                radius_km: config.detection_radius_km,
+                refresh_interval_s: config.refresh_interval_s,
+                prediction_mode: config.prediction_mode,
+            };
+            // Epic 5, Story 5.2 (AC #3): branches once on `config.provider`
+            // to choose which concrete `AircraftProvider` to construct --
+            // `start_polling` stays generic over one concrete `P` per call
+            // (monomorphized per arm), no `Box<dyn AircraftProvider>`/
+            // dynamic dispatch introduced. Same sanctioned-branch category
+            // as `build_sources`'s own provider-selection logic below, just
+            // for `AircraftProvider` instead of `LocationSource`.
+            match config.provider {
+                Provider::AdsbExchange => {
+                    manager.start_polling(AdsbExchangeSource::new(), cache, params);
+                }
+                Provider::OpenSky => {
+                    manager.start_polling(OpenSkySource::new(), cache, params);
+                }
+            }
 
             ObserverLocationState::Resolved(location)
         }

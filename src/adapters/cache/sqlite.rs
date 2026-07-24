@@ -10,10 +10,11 @@
 
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::domain::NormalizedAircraft;
-use crate::ports::{Cache, CacheError};
+use crate::ports::{Cache, CacheError, Route, RouteCache, RouteCacheError};
 
 /// Resolves the cache database file path via XDG conventions:
 /// `$XDG_CACHE_HOME/flightscope/cache.db`, falling back to
@@ -50,6 +51,17 @@ const CREATE_TABLE_SQL: &str = "
         squawk TEXT,
         category TEXT,
         data_timestamp TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS route_cache (
+        callsign TEXT PRIMARY KEY,
+        origin_icao TEXT NOT NULL,
+        origin_iata TEXT,
+        origin_name TEXT NOT NULL,
+        destination_icao TEXT NOT NULL,
+        destination_iata TEXT,
+        destination_name TEXT NOT NULL,
+        airline_name TEXT,
+        cached_at TEXT NOT NULL
     )";
 
 /// `Cache` implementation backed by a SQLite database file (AD-6).
@@ -178,6 +190,65 @@ impl Cache for SqliteCache {
             .map_err(|e| CacheError::QueryFailed(e.to_string()))?
             .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| CacheError::QueryFailed(e.to_string()))
+    }
+}
+
+/// Maps one `SELECT`ed row to a `(Route, DateTime<Utc>)` pair -- shared by
+/// nothing else yet (only `get_route` reads this table), but kept as its own
+/// function anyway to match `row_to_aircraft`'s convention: write-side field
+/// order (`upsert_route`) and read-side field order (`get_route`) can't
+/// silently drift apart from each other.
+fn row_to_route(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Route, DateTime<Utc>)> {
+    let route = Route {
+        origin_icao: row.get(0)?,
+        origin_iata: row.get(1)?,
+        origin_name: row.get(2)?,
+        destination_icao: row.get(3)?,
+        destination_iata: row.get(4)?,
+        destination_name: row.get(5)?,
+        airline_name: row.get(6)?,
+    };
+    let cached_at: DateTime<Utc> = row.get(7)?;
+    Ok((route, cached_at))
+}
+
+impl RouteCache for SqliteCache {
+    fn upsert_route(&self, callsign: &str, route: &Route) -> Result<(), RouteCacheError> {
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO route_cache (
+                    callsign, origin_icao, origin_iata, origin_name,
+                    destination_icao, destination_iata, destination_name,
+                    airline_name, cached_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    callsign,
+                    route.origin_icao,
+                    route.origin_iata,
+                    route.origin_name,
+                    route.destination_icao,
+                    route.destination_iata,
+                    route.destination_name,
+                    route.airline_name,
+                    Utc::now(),
+                ],
+            )
+            .map_err(|e| RouteCacheError::QueryFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    fn get_route(&self, callsign: &str) -> Result<Option<(Route, DateTime<Utc>)>, RouteCacheError> {
+        self.conn
+            .query_row(
+                "SELECT origin_icao, origin_iata, origin_name,
+                        destination_icao, destination_iata, destination_name,
+                        airline_name, cached_at
+                 FROM route_cache WHERE callsign = ?1",
+                params![callsign],
+                row_to_route,
+            )
+            .optional()
+            .map_err(|e| RouteCacheError::QueryFailed(e.to_string()))
     }
 }
 
@@ -332,5 +403,78 @@ mod tests {
     fn default_cache_db_path_ends_in_flightscope_cache_db() {
         let path = default_cache_db_path();
         assert!(path.ends_with("flightscope/cache.db"));
+    }
+
+    fn sample_route() -> Route {
+        Route {
+            origin_icao: "PANC".to_string(),
+            origin_iata: Some("ANC".to_string()),
+            origin_name: "Ted Stevens Anchorage International Airport".to_string(),
+            destination_icao: "KORD".to_string(),
+            destination_iata: Some("ORD".to_string()),
+            destination_name: "Chicago O'Hare International Airport".to_string(),
+            airline_name: Some("United Airlines".to_string()),
+        }
+    }
+
+    #[test]
+    fn get_route_for_never_inserted_callsign_returns_none() {
+        let cache = SqliteCache::open_in_memory();
+        assert_eq!(cache.get_route("UAL123").unwrap(), None);
+    }
+
+    #[test]
+    fn upsert_then_get_route_round_trips_every_field() {
+        let cache = SqliteCache::open_in_memory();
+        let route = sample_route();
+        cache.upsert_route("UAL123", &route).unwrap();
+        let (fetched, _cached_at) = cache.get_route("UAL123").unwrap().unwrap();
+        assert_eq!(fetched, route);
+    }
+
+    #[test]
+    fn upsert_then_get_route_preserves_the_cached_at_timestamp() {
+        let cache = SqliteCache::open_in_memory();
+        let before = Utc::now();
+        cache.upsert_route("UAL123", &sample_route()).unwrap();
+        let after = Utc::now();
+
+        let (_route, cached_at) = cache.get_route("UAL123").unwrap().unwrap();
+        assert!(
+            cached_at >= before && cached_at <= after,
+            "cached_at ({cached_at}) should fall between {before} and {after}"
+        );
+    }
+
+    #[test]
+    fn second_upsert_for_the_same_callsign_updates_rather_than_duplicates() {
+        let cache = SqliteCache::open_in_memory();
+        cache.upsert_route("UAL123", &sample_route()).unwrap();
+
+        let mut updated = sample_route();
+        updated.destination_icao = "KJFK".to_string();
+        cache.upsert_route("UAL123", &updated).unwrap();
+
+        let count: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM route_cache", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "should update the existing row, not insert a second one"
+        );
+
+        let (fetched, _) = cache.get_route("UAL123").unwrap().unwrap();
+        assert_eq!(fetched.destination_icao, "KJFK");
+    }
+
+    #[test]
+    fn route_cache_and_aircraft_cache_coexist_in_the_same_database() {
+        let cache = SqliteCache::open_in_memory();
+        cache.upsert_aircraft(&sample_aircraft("abc123")).unwrap();
+        cache.upsert_route("UAL123", &sample_route()).unwrap();
+
+        assert!(cache.get_aircraft("abc123").unwrap().is_some());
+        assert!(cache.get_route("UAL123").unwrap().is_some());
     }
 }

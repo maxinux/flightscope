@@ -21,6 +21,7 @@
 use eframe::egui;
 
 use crate::config::{self, Config, ManualLocation, PredictionMode, Provider, Units};
+use crate::domain;
 
 use super::theme;
 
@@ -119,22 +120,34 @@ pub fn render(
                 result = Some(updated);
             }
 
-            let mut altitude = current
+            // Review patch: `Config.observer_altitude_m` is always stored
+            // in meters, but the row now respects the Units toggle like
+            // every other surface (Detail/Main List/Compass) already does
+            // for altitude -- convert for display/edit, convert back on
+            // commit, rather than always showing meters regardless of
+            // `current.units`.
+            let altitude_m = current
                 .observer_altitude_m
                 .or(resolved_alt_m)
                 .unwrap_or(0.0);
+            let (altitude_label, mut altitude_display) =
+                altitude_label_and_display(altitude_m, current.units);
             if numeric_row(
                 ui,
                 &palette,
-                "Altitude (m)",
+                altitude_label,
                 ui.id().with("settings_alt_err"),
-                &mut altitude,
+                &mut altitude_display,
                 1.0,
                 validate_altitude,
             ) && result.is_none()
             {
                 let mut updated = current.clone();
-                updated.observer_altitude_m = Some(altitude);
+                let committed_altitude_m = match current.units {
+                    Units::Imperial => domain::ft_to_m(altitude_display),
+                    Units::Metric => altitude_display,
+                };
+                updated.observer_altitude_m = Some(committed_altitude_m);
                 result = Some(updated);
             }
 
@@ -144,9 +157,10 @@ pub fn render(
                     .font(theme::font_id_ui())
                     .color(palette.ink_secondary),
             );
+            let radius_err_id = ui.id().with("settings_radius_err");
             ui.horizontal(|ui| {
                 for preset in config::RADIUS_PRESETS_KM {
-                    let selected = (current.detection_radius_km - preset).abs() < f64::EPSILON;
+                    let selected = radius_preset_selected(current.detection_radius_km, preset);
                     let text =
                         egui::RichText::new(format!("{preset:.0} km")).font(theme::font_id_ui());
                     let button = egui::Button::new(text).fill(if selected {
@@ -158,6 +172,13 @@ pub fn render(
                         let mut updated = current.clone();
                         updated.detection_radius_km = preset;
                         result = Some(updated);
+                        // Review patch: a preset commit bypasses
+                        // `numeric_row`'s own error-clearing -- without
+                        // this, a stale "Custom radius" error from an
+                        // earlier invalid typed value would keep rendering
+                        // under an already-valid, already-committed field.
+                        ui.ctx()
+                            .data_mut(|d| d.remove_temp::<String>(radius_err_id));
                     }
                 }
             });
@@ -166,7 +187,7 @@ pub fn render(
                 ui,
                 &palette,
                 "Custom radius (km)",
-                ui.id().with("settings_radius_err"),
+                radius_err_id,
                 &mut radius,
                 1.0,
                 validate_radius,
@@ -177,15 +198,16 @@ pub fn render(
                 result = Some(updated);
             }
 
+            let refresh_err_id = ui.id().with("settings_refresh_err");
             let mut refresh_interval = current.refresh_interval_s;
             if numeric_row(
                 ui,
                 &palette,
                 "Refresh Interval (s)",
-                ui.id().with("settings_refresh_err"),
+                refresh_err_id,
                 &mut refresh_interval,
                 1.0,
-                validate_refresh_interval,
+                |v| validate_refresh_interval(v, current.provider),
             ) && result.is_none()
             {
                 let mut updated = current.clone();
@@ -200,13 +222,44 @@ pub fn render(
                 "Provider",
                 "settings_provider",
                 current.provider,
-                &[(Provider::AdsbExchange, "ADS-B Exchange")],
+                &[
+                    (Provider::AdsbExchange, "ADS-B Exchange"),
+                    (Provider::OpenSky, "OpenSky Network"),
+                ],
             ) && result.is_none()
             {
                 let mut updated = current.clone();
                 updated.provider = new_provider;
+                // Epic 5, Story 5.2 AC #2: keep the persisted config from
+                // ever holding a provider/interval combination that's
+                // invalid for the newly-selected provider, even before the
+                // restart that actually switches the running poll loop.
+                updated.refresh_interval_s = corrected_refresh_interval_for_provider(
+                    current.refresh_interval_s,
+                    new_provider,
+                );
                 result = Some(updated);
+                // Review patch: a provider switch can silently correct an
+                // out-of-range Refresh Interval without ever going through
+                // that widget's own `interaction_ended` path -- without
+                // this, a stale error from an earlier invalid edit would
+                // keep rendering under a field whose value is now valid.
+                // Same "bypassing commit must also clear the error"
+                // precedent the radius-preset buttons already established.
+                ui.ctx()
+                    .data_mut(|d| d.remove_temp::<String>(refresh_err_id));
             }
+            // Epic 5, Story 5.2 AC #1: Provider is the one Settings row
+            // that does *not* take effect immediately -- live provider
+            // hot-swap would require AircraftProvider to become
+            // dyn-compatible, deliberately out of scope. Static caption,
+            // not conditional on a pending change.
+            ui.label(
+                egui::RichText::new("Takes effect on next launch")
+                    .font(theme::font_id_ui())
+                    .color(palette.ink_secondary),
+            );
+            ui.add_space(theme::spacing::S2);
 
             if let Some(new_units) = enum_row(
                 ui,
@@ -284,7 +337,7 @@ fn numeric_row(
     error_id: egui::Id,
     value: &mut f64,
     speed: f64,
-    validate: fn(f64) -> Result<(), &'static str>,
+    validate: impl Fn(f64) -> Result<(), &'static str>,
 ) -> bool {
     let mut valid_change = false;
 
@@ -303,8 +356,18 @@ fn numeric_row(
                         .font(theme::font_id_ui())
                         .color(palette.ink_secondary),
                 );
+                let original = *value;
                 let response = ui.add(egui::DragValue::new(value).speed(speed));
-                if response.changed() {
+                // Review patch: only treat this as a *commit* once the
+                // interaction has actually ended (drag released, or a
+                // keyboard-typed edit lost focus) -- `response.changed()`
+                // alone fires on every frame the value moves during an
+                // active drag, which would call `Config::save`/wake the
+                // polling loop dozens of times per second for the drag's
+                // duration. Matches this story's own "Enter/blur... for
+                // text inputs" design intent extended to numeric fields.
+                let interaction_ended = response.drag_stopped() || response.lost_focus();
+                if interaction_ended && *value != original {
                     match validate(*value) {
                         Ok(()) => {
                             ui.ctx().data_mut(|d| d.remove_temp::<String>(error_id));
@@ -387,6 +450,29 @@ fn enum_row<T: PartialEq + Copy>(
     changed.then_some(selected)
 }
 
+/// Whether `current_radius_km` matches `preset_km` closely enough to
+/// highlight it as the active preset (review patch, extracted for
+/// testability -- same "pure function, direct unit test" precedent
+/// `compass::marker_style`/`main_list::dimmed_ink_color` already
+/// established) -- `1e-6`, not `f64::EPSILON` (~2.2e-16, the tightest
+/// possible float tolerance), so a value that round-tripped through TOML
+/// serialization doesn't silently stop matching its own preset.
+fn radius_preset_selected(current_radius_km: f64, preset_km: f64) -> bool {
+    (current_radius_km - preset_km).abs() < 1e-6
+}
+
+/// The Settings altitude row's label and displayed value for the current
+/// units toggle (review patch, extracted for testability) --
+/// `Config.observer_altitude_m` is always stored in meters; Imperial
+/// converts it to feet for display (matching Detail/Main List/Compass's
+/// own altitude convention), Metric shows it as-is.
+fn altitude_label_and_display(altitude_m: f64, units: Units) -> (&'static str, f64) {
+    match units {
+        Units::Imperial => ("Altitude (ft)", domain::m_to_ft(altitude_m)),
+        Units::Metric => ("Altitude (m)", altitude_m),
+    }
+}
+
 fn validate_latitude(latitude: f64) -> Result<(), &'static str> {
     if latitude.is_finite() && (-90.0..=90.0).contains(&latitude) {
         Ok(())
@@ -419,13 +505,43 @@ fn validate_radius(radius: f64) -> Result<(), &'static str> {
     }
 }
 
-fn validate_refresh_interval(interval: f64) -> Result<(), &'static str> {
+fn validate_refresh_interval(interval: f64, provider: Provider) -> Result<(), &'static str> {
     if interval.is_finite()
-        && (config::MIN_REFRESH_INTERVAL_S..=config::MAX_REFRESH_INTERVAL_S).contains(&interval)
+        && (config::min_refresh_interval_s(provider)..=config::MAX_REFRESH_INTERVAL_S)
+            .contains(&interval)
     {
         Ok(())
     } else {
-        Err("Refresh interval must be within the allowed range")
+        // Review patch: report the actual provider-specific range, matching
+        // `ConfigError::InvalidRefreshInterval`'s own `Display` impl (same
+        // story, `config.rs`) -- the two error-reporting paths this story
+        // touches were left inconsistent otherwise. Two static messages
+        // (not a dynamically-formatted one) since there are only ever two
+        // providers' worth of bounds to report, keeping `numeric_row`'s
+        // `&'static str` error-message contract unchanged.
+        match provider {
+            Provider::AdsbExchange => Err("Refresh interval must be within 300–3600 seconds"),
+            Provider::OpenSky => Err(
+                "Refresh interval must be within 600–3600 seconds (OpenSky's stricter quota-safe floor)",
+            ),
+        }
+    }
+}
+
+/// Returns `current_interval` unchanged if it's already valid for
+/// `new_provider`, otherwise `new_provider`'s own default (Epic 5, Story
+/// 5.2 AC #2) -- keeps a Settings-driven provider switch from persisting a
+/// provider/interval combination that's invalid for the new provider, even
+/// for the remainder of the current session before a restart actually
+/// switches the running poll loop. Extracted as a pure function for direct
+/// unit testing, same "extract for testability" precedent
+/// `radius_preset_selected`/`altitude_label_and_display` already
+/// established in this file.
+fn corrected_refresh_interval_for_provider(current_interval: f64, new_provider: Provider) -> f64 {
+    if validate_refresh_interval(current_interval, new_provider).is_ok() {
+        current_interval
+    } else {
+        config::default_refresh_interval_s(new_provider)
     }
 }
 
@@ -469,12 +585,99 @@ mod tests {
     }
 
     #[test]
-    fn validate_refresh_interval_accepts_only_the_configured_range() {
-        assert!(validate_refresh_interval(config::MIN_REFRESH_INTERVAL_S).is_ok());
-        assert!(validate_refresh_interval(config::MAX_REFRESH_INTERVAL_S).is_ok());
-        assert!(validate_refresh_interval(config::MIN_REFRESH_INTERVAL_S - 1.0).is_err());
-        assert!(validate_refresh_interval(config::MAX_REFRESH_INTERVAL_S + 1.0).is_err());
-        assert!(validate_refresh_interval(f64::NAN).is_err());
+    fn validate_refresh_interval_accepts_only_the_configured_range_for_adsb_exchange() {
+        assert!(
+            validate_refresh_interval(config::MIN_REFRESH_INTERVAL_S, Provider::AdsbExchange)
+                .is_ok()
+        );
+        assert!(
+            validate_refresh_interval(config::MAX_REFRESH_INTERVAL_S, Provider::AdsbExchange)
+                .is_ok()
+        );
+        assert!(
+            validate_refresh_interval(config::MIN_REFRESH_INTERVAL_S - 1.0, Provider::AdsbExchange)
+                .is_err()
+        );
+        assert!(
+            validate_refresh_interval(config::MAX_REFRESH_INTERVAL_S + 1.0, Provider::AdsbExchange)
+                .is_err()
+        );
+        assert!(validate_refresh_interval(f64::NAN, Provider::AdsbExchange).is_err());
+    }
+
+    #[test]
+    fn validate_refresh_interval_uses_opensky_s_stricter_floor() {
+        assert!(validate_refresh_interval(300.0, Provider::OpenSky).is_err());
+        assert!(
+            validate_refresh_interval(config::OPENSKY_MIN_REFRESH_INTERVAL_S, Provider::OpenSky)
+                .is_ok()
+        );
+        // Still valid for ADS-B Exchange -- the floor is provider-specific.
+        assert!(validate_refresh_interval(300.0, Provider::AdsbExchange).is_ok());
+    }
+
+    #[test]
+    fn validate_refresh_interval_error_message_reports_the_actual_provider_specific_range() {
+        let adsb_err = validate_refresh_interval(1.0, Provider::AdsbExchange).unwrap_err();
+        assert!(adsb_err.contains("300"), "got: {adsb_err}");
+        let opensky_err = validate_refresh_interval(1.0, Provider::OpenSky).unwrap_err();
+        assert!(opensky_err.contains("600"), "got: {opensky_err}");
+        assert_ne!(
+            adsb_err, opensky_err,
+            "the two providers' error messages should differ"
+        );
+    }
+
+    #[test]
+    fn corrected_refresh_interval_for_provider_keeps_a_still_valid_interval_unchanged() {
+        assert_eq!(
+            corrected_refresh_interval_for_provider(900.0, Provider::OpenSky),
+            900.0
+        );
+        assert_eq!(
+            corrected_refresh_interval_for_provider(300.0, Provider::AdsbExchange),
+            300.0
+        );
+    }
+
+    #[test]
+    fn corrected_refresh_interval_for_provider_corrects_a_now_invalid_interval_to_the_new_defaults()
+    {
+        // 300s is valid for ADS-B Exchange but below OpenSky's 600s floor.
+        assert_eq!(
+            corrected_refresh_interval_for_provider(300.0, Provider::OpenSky),
+            config::OPENSKY_DEFAULT_REFRESH_INTERVAL_S
+        );
+    }
+
+    #[test]
+    fn corrected_refresh_interval_for_provider_switching_back_keeps_a_still_valid_interval() {
+        // 900s (a plausible OpenSky-era value) is also valid for ADS-B
+        // Exchange's own wider range -- switching back shouldn't churn it.
+        assert_eq!(
+            corrected_refresh_interval_for_provider(900.0, Provider::AdsbExchange),
+            900.0
+        );
+    }
+
+    #[test]
+    fn radius_preset_selected_matches_exact_and_near_equal_values() {
+        assert!(radius_preset_selected(50.0, 50.0));
+        // Simulates float drift from a TOML serialize/deserialize round
+        // trip -- still within `1e-6`, unlike `f64::EPSILON`.
+        assert!(radius_preset_selected(50.0 + 1e-9, 50.0));
+        assert!(!radius_preset_selected(50.0, 25.0));
+    }
+
+    #[test]
+    fn altitude_label_and_display_converts_only_under_imperial() {
+        let (label, value) = altitude_label_and_display(3048.0, Units::Metric);
+        assert_eq!(label, "Altitude (m)");
+        assert!((value - 3048.0).abs() < 1e-9);
+
+        let (label, value) = altitude_label_and_display(3048.0, Units::Imperial);
+        assert_eq!(label, "Altitude (ft)");
+        assert!((value - 10_000.0).abs() < 1e-6);
     }
 
     #[test]
@@ -485,6 +688,18 @@ mod tests {
                 let _ = render(ui, dark_mode, &config, 0.0, 0.0, Some(0.0));
             });
         }
+    }
+
+    #[test]
+    fn render_does_not_panic_with_opensky_selected() {
+        let config = Config {
+            provider: Provider::OpenSky,
+            refresh_interval_s: config::OPENSKY_DEFAULT_REFRESH_INTERVAL_S,
+            ..Config::default()
+        };
+        egui::__run_test_ui(|ui| {
+            let _ = render(ui, true, &config, 0.0, 0.0, Some(0.0));
+        });
     }
 
     #[test]

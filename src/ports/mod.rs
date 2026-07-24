@@ -158,3 +158,106 @@ pub trait Cache {
     /// can't do that without already knowing every ICAO Hex to ask for.
     fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError>;
 }
+
+/// A resolved flight route, looked up by callsign (Epic 6, Story 6.1) --
+/// fills the origin/destination gap every `AircraftProvider` has left
+/// `None` since Story 1.3 (route data has never been part of ADS-B
+/// Exchange's or OpenSky's live-position feeds). Origin/destination ICAO
+/// code and name are required (not `Option`) since the confirmed route-
+/// lookup source always returns both together when a route is found at
+/// all; `iata_code` stays `Option` since not every airport carries one.
+/// `airline_name` is `Option` since a route can be found with no airline
+/// on record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Route {
+    pub origin_icao: String,
+    pub origin_iata: Option<String>,
+    pub origin_name: String,
+    pub destination_icao: String,
+    pub destination_iata: Option<String>,
+    pub destination_name: String,
+    pub airline_name: Option<String>,
+}
+
+/// `RouteLookup`'s own dedicated error type (AD-6 discipline, same
+/// precedent `LocationError`/`ProviderError`/`CacheError` already set) --
+/// never conflated with another port's error. `NotFound` is distinct from
+/// `Unavailable`: a route genuinely not being on record (common for GA,
+/// military, and some cargo callsigns) is an expected outcome, not a
+/// failure of the lookup service itself.
+#[derive(Debug)]
+pub enum RouteLookupError {
+    /// The callsign has no route on record -- not a failure, a common,
+    /// expected outcome the caller must handle gracefully.
+    NotFound,
+    /// The lookup service could not be reached, timed out, or is not
+    /// running.
+    Unavailable,
+    /// The lookup service responded, but the response couldn't be parsed
+    /// into the expected shape.
+    MalformedResponse,
+}
+
+impl std::fmt::Display for RouteLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RouteLookupError::NotFound => write!(f, "not found"),
+            RouteLookupError::Unavailable => write!(f, "unavailable"),
+            RouteLookupError::MalformedResponse => write!(f, "malformed response"),
+        }
+    }
+}
+
+impl std::error::Error for RouteLookupError {}
+
+/// A source of flight routes, keyed by callsign (Epic 6, Story 6.1). `impl
+/// Future` (not `async fn` sugar), matching `AircraftProvider::fetch`'s
+/// exact shape and reasoning -- avoids `warn(async_fn_in_trait)` on this
+/// `pub` trait.
+pub trait RouteLookup {
+    fn name(&self) -> &'static str;
+    fn lookup_route(
+        &self,
+        callsign: &str,
+    ) -> impl std::future::Future<Output = Result<Route, RouteLookupError>>;
+}
+
+/// `RouteCache`'s own dedicated error type (AD-6 discipline, same
+/// precedent `CacheError` already set) -- a route-cache failure and an
+/// aircraft-cache failure must stay distinguishable to whatever calls
+/// either.
+#[derive(Debug)]
+pub enum RouteCacheError {
+    Unavailable(String),
+    QueryFailed(String),
+}
+
+impl std::fmt::Display for RouteCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RouteCacheError::Unavailable(msg) => write!(f, "unavailable: {msg}"),
+            RouteCacheError::QueryFailed(msg) => write!(f, "query failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for RouteCacheError {}
+
+/// A local cache of previously-looked-up routes, keyed by callsign (Epic 6,
+/// Story 6.1). Deliberately "dumb" -- `get_route` returns the cached
+/// timestamp alongside the `Route`, but this port applies no staleness/TTL
+/// policy itself, the same "`app/` alone decides what counts as too old"
+/// precedent `Cache::get_all_aircraft` already established (AD-2) for
+/// aircraft-position cache fallback.
+pub trait RouteCache {
+    /// Inserts or updates the cached route for `callsign`. A second call
+    /// for the same `callsign` updates the existing row rather than
+    /// creating a duplicate.
+    fn upsert_route(&self, callsign: &str, route: &Route) -> Result<(), RouteCacheError>;
+    /// Looks up a previously-cached route by callsign, alongside when it
+    /// was cached. `Ok(None)` means "not cached yet" -- not an error.
+    fn get_route(
+        &self,
+        callsign: &str,
+    ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError>;
+}
