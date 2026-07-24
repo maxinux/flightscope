@@ -47,6 +47,7 @@ pub fn render(
     observer_location: &ObserverLocationState,
     detection_radius_km: f64,
     selected_icao_hex: Option<&str>,
+    dimmed: bool,
 ) -> Option<String> {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -94,7 +95,7 @@ pub fn render(
         );
         let marker_pos = center + offset;
         let is_the_one = entry.aircraft.icao_hex == the_one_hex;
-        let (color, marker_radius) = marker_style(is_the_one, &palette);
+        let (color, marker_radius) = marker_style(is_the_one, dimmed, &palette);
         ui.painter().circle_filled(marker_pos, marker_radius, color);
 
         // Same click-sensing pattern `main_list.rs`'s row loop already
@@ -160,12 +161,27 @@ fn marker_offset(
 /// marker's (color, radius) -- extracted so a regression in this wiring has
 /// a unit test to catch it, rather than only the pure `the_one_icao_hex`
 /// resolver being covered.
-fn marker_style(is_the_one: bool, palette: &theme::Palette) -> (egui::Color32, f32) {
-    if is_the_one {
+///
+/// `dimmed` (Story 3.5, AC #1) mutes the marker color via
+/// `Color32::gamma_multiply` when `app/`'s `DataSourceStatus != Live` -- no
+/// DESIGN.md token exists for a "dimmed marker" (only `{colors.ink-secondary}`
+/// for dimmed *text*, which doesn't fit a marker fill), so this reuses the
+/// existing amber/cyan colors via a mechanical brightness transform rather
+/// than inventing a new hex value. 0.6 is a disclosed default -- no exact
+/// factor is specified anywhere -- chosen to stay visibly muted while still
+/// reading as the same hue.
+fn marker_style(is_the_one: bool, dimmed: bool, palette: &theme::Palette) -> (egui::Color32, f32) {
+    let (color, radius) = if is_the_one {
         (palette.accent_cyan, SELECTED_MARKER_RADIUS_PX)
     } else {
         (palette.accent_amber, MARKER_RADIUS_PX)
-    }
+    };
+    let color = if dimmed {
+        color.gamma_multiply(0.6)
+    } else {
+        color
+    };
+    (color, radius)
 }
 
 /// Draws the ring, N/E/S/W cardinal labels, and the observer's own marker
@@ -273,7 +289,7 @@ mod tests {
     #[test]
     fn marker_style_the_one_is_cyan_and_larger() {
         let palette = theme::Palette::for_theme(true);
-        let (color, radius) = marker_style(true, &palette);
+        let (color, radius) = marker_style(true, false, &palette);
         assert_eq!(color, palette.accent_cyan);
         assert_eq!(radius, SELECTED_MARKER_RADIUS_PX);
     }
@@ -281,8 +297,26 @@ mod tests {
     #[test]
     fn marker_style_ordinary_aircraft_is_amber_and_smaller() {
         let palette = theme::Palette::for_theme(true);
-        let (color, radius) = marker_style(false, &palette);
+        let (color, radius) = marker_style(false, false, &palette);
         assert_eq!(color, palette.accent_amber);
+        assert_eq!(radius, MARKER_RADIUS_PX);
+    }
+
+    #[test]
+    fn marker_style_dimmed_the_one_is_a_muted_cyan_same_radius() {
+        let palette = theme::Palette::for_theme(true);
+        let (color, radius) = marker_style(true, true, &palette);
+        assert_eq!(color, palette.accent_cyan.gamma_multiply(0.6));
+        assert_ne!(color, palette.accent_cyan);
+        assert_eq!(radius, SELECTED_MARKER_RADIUS_PX);
+    }
+
+    #[test]
+    fn marker_style_dimmed_ordinary_aircraft_is_a_muted_amber_same_radius() {
+        let palette = theme::Palette::for_theme(true);
+        let (color, radius) = marker_style(false, true, &palette);
+        assert_eq!(color, palette.accent_amber.gamma_multiply(0.6));
+        assert_ne!(color, palette.accent_amber);
         assert_eq!(radius, MARKER_RADIUS_PX);
     }
 
@@ -334,7 +368,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(hover, |ui| {
-            render(ui, true, snapshot, observer_location, 50.0, None);
+            render(ui, true, snapshot, observer_location, 50.0, None, false);
         });
 
         let press = egui::RawInput {
@@ -347,7 +381,7 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(press, |ui| {
-            render(ui, true, snapshot, observer_location, 50.0, None);
+            render(ui, true, snapshot, observer_location, 50.0, None, false);
         });
 
         let release = egui::RawInput {
@@ -361,7 +395,7 @@ mod tests {
         };
         let mut clicked_hex = None;
         let _ = ctx.run_ui(release, |ui| {
-            clicked_hex = render(ui, true, snapshot, observer_location, 50.0, None);
+            clicked_hex = render(ui, true, snapshot, observer_location, 50.0, None, false);
         });
         clicked_hex
     }
@@ -426,8 +460,22 @@ mod tests {
 
         for (snapshot, state) in cases {
             egui::__run_test_ui(|ui| {
-                render(ui, true, &snapshot, &state, 50.0, None);
+                render(ui, true, &snapshot, &state, 50.0, None, false);
             });
         }
+    }
+
+    #[test]
+    fn render_does_not_panic_when_dimmed() {
+        let resolved = ObserverLocationState::Resolved(Location {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_m: None,
+        });
+        let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
+
+        egui::__run_test_ui(|ui| {
+            render(ui, true, &snapshot, &resolved, 50.0, None, true);
+        });
     }
 }

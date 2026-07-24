@@ -33,9 +33,11 @@ pub fn render(
     observer_latitude: f64,
     observer_longitude: f64,
     observer_altitude_m: Option<f64>,
+    dimmed: bool,
 ) -> bool {
     let palette = theme::Palette::for_theme(dark_mode);
     let mut close_clicked = false;
+    let data_color = dimmed_ink_color(dimmed, &palette);
 
     egui::Panel::right("aircraft_detail_panel")
         .frame(
@@ -64,7 +66,7 @@ pub fn render(
             ui.label(
                 egui::RichText::new(aircraft.callsign.as_deref().unwrap_or("—"))
                     .font(theme::font_id_data_lg())
-                    .color(palette.ink_primary),
+                    .color(data_color),
             );
             ui.add_space(theme::spacing::S2);
 
@@ -96,36 +98,41 @@ pub fn render(
                 &palette,
                 "Registration",
                 aircraft.registration.as_deref().unwrap_or("—"),
+                data_color,
             );
-            field_row(ui, &palette, "Owner", "—");
+            field_row(ui, &palette, "Owner", "—", data_color);
             field_row(
                 ui,
                 &palette,
                 "Manufacturer",
                 aircraft.manufacturer.as_deref().unwrap_or("—"),
+                data_color,
             );
             field_row(
                 ui,
                 &palette,
                 "Type",
                 aircraft.aircraft_type.as_deref().unwrap_or("—"),
+                data_color,
             );
             field_row(
                 ui,
                 &palette,
                 "Operator",
                 aircraft.operator.as_deref().unwrap_or("—"),
+                data_color,
             );
 
             let route =
                 domain::format_route(aircraft.origin.as_deref(), aircraft.destination.as_deref());
-            field_row(ui, &palette, "Route", &route);
+            field_row(ui, &palette, "Route", &route, data_color);
 
             field_row(
                 ui,
                 &palette,
                 "Distance",
                 &format!("{:.1} km", ranked.distance_km),
+                data_color,
             );
             field_row(
                 ui,
@@ -136,12 +143,14 @@ pub fn render(
                     domain::compass_abbreviation(ranked.bearing_deg),
                     ranked.bearing_deg
                 ),
+                data_color,
             );
             field_row(
                 ui,
                 &palette,
                 "Elevation Angle",
                 &format_elevation(elevation),
+                data_color,
             );
             field_row(
                 ui,
@@ -151,6 +160,7 @@ pub fn render(
                     .altitude_ft
                     .map(|ft| format!("{ft:.0} ft"))
                     .unwrap_or_else(|| "—".to_string()),
+                data_color,
             );
             field_row(
                 ui,
@@ -160,6 +170,7 @@ pub fn render(
                     .ground_speed_kt
                     .map(|kt| format!("{kt:.0} kt"))
                     .unwrap_or_else(|| "—".to_string()),
+                data_color,
             );
             field_row(
                 ui,
@@ -169,6 +180,7 @@ pub fn render(
                     .heading_deg
                     .map(|h| format!("{h:.0}°"))
                     .unwrap_or_else(|| "—".to_string()),
+                data_color,
             );
             field_row(
                 ui,
@@ -178,13 +190,20 @@ pub fn render(
                     .vertical_speed_fpm
                     .map(|v| format!("{v:.0} fpm"))
                     .unwrap_or_else(|| "—".to_string()),
+                data_color,
             );
 
             let eta = domain::eta_overhead_minutes(aircraft, observer_latitude, observer_longitude);
-            field_row(ui, &palette, "ETA overhead", &format_eta(eta));
+            field_row(ui, &palette, "ETA overhead", &format_eta(eta), data_color);
 
             let data_age = domain::data_age_seconds(aircraft);
-            field_row(ui, &palette, "Data Age", &format_data_age(data_age));
+            field_row(
+                ui,
+                &palette,
+                "Data Age",
+                &format_data_age(data_age),
+                data_color,
+            );
 
             // No photo section (AC #4) -- no data source exists anywhere.
             // No Confidence badge (Story 3.2) -- not this story's job.
@@ -193,7 +212,26 @@ pub fn render(
     close_clicked
 }
 
-fn field_row(ui: &mut egui::Ui, palette: &theme::Palette, label: &str, value: &str) {
+/// Field value text color -- extracted as a pure function (review patch,
+/// Story 3.5) so a regression in the dimming swap has a direct unit test to
+/// catch it, same "extract for testability" precedent `compass::marker_style`
+/// / `main_list::dimmed_ink_color` already established, rather than only the
+/// `render_does_not_panic_when_dimmed` smoke test covering this.
+fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::Color32 {
+    if dimmed {
+        palette.ink_secondary
+    } else {
+        palette.ink_primary
+    }
+}
+
+fn field_row(
+    ui: &mut egui::Ui,
+    palette: &theme::Palette,
+    label: &str,
+    value: &str,
+    value_color: egui::Color32,
+) {
     ui.horizontal(|ui| {
         ui.label(
             egui::RichText::new(label)
@@ -203,7 +241,7 @@ fn field_row(ui: &mut egui::Ui, palette: &theme::Palette, label: &str, value: &s
         ui.label(
             egui::RichText::new(value)
                 .font(theme::font_id_data())
-                .color(palette.ink_primary),
+                .color(value_color),
         );
     });
 }
@@ -308,10 +346,18 @@ mod tests {
     }
 
     #[test]
+    fn dimmed_ink_color_swaps_ink_primary_for_ink_secondary_only_when_dimmed() {
+        let palette = theme::Palette::for_theme(true);
+        assert_eq!(dimmed_ink_color(false, &palette), palette.ink_primary);
+        assert_eq!(dimmed_ink_color(true, &palette), palette.ink_secondary);
+        assert_ne!(dimmed_ink_color(true, &palette), palette.ink_primary);
+    }
+
+    #[test]
     fn render_does_not_panic() {
         let ranked = sample_ranked("abc123");
         egui::__run_test_ui(|ui| {
-            let _ = render(ui, true, &ranked, 0.0, 0.0, Some(0.0));
+            let _ = render(ui, true, &ranked, 0.0, 0.0, Some(0.0), false);
         });
     }
 
@@ -320,8 +366,16 @@ mod tests {
         let ranked = sample_ranked_with_prediction("abc123");
         for dark_mode in [true, false] {
             egui::__run_test_ui(|ui| {
-                let _ = render(ui, dark_mode, &ranked, 0.0, 0.0, Some(0.0));
+                let _ = render(ui, dark_mode, &ranked, 0.0, 0.0, Some(0.0), false);
             });
         }
+    }
+
+    #[test]
+    fn render_does_not_panic_when_dimmed() {
+        let ranked = sample_ranked_with_prediction("abc123");
+        egui::__run_test_ui(|ui| {
+            let _ = render(ui, true, &ranked, 0.0, 0.0, Some(0.0), true);
+        });
     }
 }

@@ -116,6 +116,7 @@ pub fn ranked_aircraft(
 ///
 /// Returns the `icao_hex` of a row clicked *this frame* (Story 1.5's
 /// click-to-open-Detail trigger), or `None` on every other frame.
+#[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling)
 pub fn render(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -124,6 +125,7 @@ pub fn render(
     observer_location: &ObserverLocationState,
     detection_radius_km: f64,
     selected_icao_hex: Option<&str>,
+    dimmed: bool,
 ) -> Option<String> {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -200,7 +202,7 @@ pub fn render(
         }
 
         ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
-            render_row(ui, &palette, entry);
+            render_row(ui, &palette, entry, dimmed);
         });
     }
 
@@ -222,6 +224,21 @@ pub(super) fn the_one_icao_hex<'a>(
     selected_icao_hex
         .filter(|hex| ranked.iter().any(|entry| entry.aircraft.icao_hex == *hex))
         .unwrap_or(ranked[0].aircraft.icao_hex.as_str())
+}
+
+/// Forces a `RankedAircraft`'s `Prediction.confidence` (if present) to
+/// `Low` -- used by `ui/mod.rs` (Story 3.5, AC #4) when the selected
+/// aircraft has dropped out of the live feed and Aircraft Detail is
+/// showing its last-known, frozen data: confidence falls to `Low` as a
+/// direct, immediate consequence of no longer being live, not a gradual
+/// decay. Position/bearing/distance and every other field are left exactly
+/// as retained -- "last-known data" means frozen, not re-projected.
+/// A no-op when `prediction` is `None`.
+pub(super) fn with_confidence_forced_to_low(mut ranked: RankedAircraft) -> RankedAircraft {
+    if let Some(prediction) = &mut ranked.prediction {
+        prediction.confidence = domain::PredictionConfidence::Low;
+    }
+    ranked
 }
 
 /// Persistent Direction Assistance callout for "the one" aircraft (FR-12)
@@ -306,7 +323,21 @@ pub(super) fn render_empty_state(
     );
 }
 
-fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraft) {
+/// Row callsign text color -- extracted as a pure function (review patch,
+/// Story 3.5) so a regression in the dimming swap has a direct unit test to
+/// catch it, same "extract for testability" precedent `compass::marker_style`
+/// already established, rather than only the `render_does_not_panic_when_dimmed`
+/// smoke test covering this.
+fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::Color32 {
+    if dimmed {
+        palette.ink_secondary
+    } else {
+        palette.ink_primary
+    }
+}
+
+fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraft, dimmed: bool) {
+    let callsign_color = dimmed_ink_color(dimmed, palette);
     egui::Frame::new()
         .fill(palette.surface_raised)
         .corner_radius(theme::rounding::SM)
@@ -320,7 +351,7 @@ fn render_row(ui: &mut egui::Ui, palette: &theme::Palette, entry: &RankedAircraf
                     ui.label(
                         egui::RichText::new(entry.aircraft.callsign.as_deref().unwrap_or("—"))
                             .font(theme::font_id_data())
-                            .color(palette.ink_primary),
+                            .color(callsign_color),
                     );
 
                     // Airline/route are always "—" for now -- Story 1.3's
@@ -433,6 +464,14 @@ mod tests {
     }
 
     #[test]
+    fn dimmed_ink_color_swaps_ink_primary_for_ink_secondary_only_when_dimmed() {
+        let palette = theme::Palette::for_theme(true);
+        assert_eq!(dimmed_ink_color(false, &palette), palette.ink_primary);
+        assert_eq!(dimmed_ink_color(true, &palette), palette.ink_secondary);
+        assert_ne!(dimmed_ink_color(true, &palette), palette.ink_primary);
+    }
+
+    #[test]
     fn filters_out_aircraft_beyond_detection_radius() {
         // ~1.1 degrees latitude is ~122km -- well past a 50km radius.
         let snapshot = vec![
@@ -536,6 +575,46 @@ mod tests {
     }
 
     #[test]
+    fn with_confidence_forced_to_low_downgrades_an_existing_prediction() {
+        let snapshot = vec![entry_with_prediction(
+            sample_aircraft("abc123", 0.05, 0.0),
+            domain::Prediction {
+                predicted_latitude: 0.05,
+                predicted_longitude: 0.0,
+                confidence: domain::PredictionConfidence::High,
+            },
+        )];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        let original = ranked[0].clone();
+
+        let downgraded = with_confidence_forced_to_low(ranked.into_iter().next().unwrap());
+
+        assert_eq!(
+            downgraded.prediction.as_ref().map(|p| p.confidence),
+            Some(domain::PredictionConfidence::Low)
+        );
+        // Everything else is untouched -- "last-known data" is frozen, not
+        // re-projected.
+        assert_eq!(downgraded.aircraft.icao_hex, original.aircraft.icao_hex);
+        assert_eq!(downgraded.distance_km, original.distance_km);
+        assert_eq!(downgraded.bearing_deg, original.bearing_deg);
+        assert_eq!(
+            downgraded.prediction.as_ref().map(|p| p.predicted_latitude),
+            original.prediction.as_ref().map(|p| p.predicted_latitude)
+        );
+    }
+
+    #[test]
+    fn with_confidence_forced_to_low_is_a_no_op_without_a_prediction() {
+        let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+
+        let result = with_confidence_forced_to_low(ranked.into_iter().next().unwrap());
+
+        assert!(result.prediction.is_none());
+    }
+
+    #[test]
     fn a_prediction_determines_the_effective_distance_and_bearing_used_for_ranking() {
         // Raw fix is due north at ~11km (well within a 50km radius), but the
         // projected position is due east and just past the radius -- if
@@ -602,10 +681,27 @@ mod tests {
             for (snapshot, state) in cases.clone() {
                 egui::__run_test_ui(|ui| {
                     let ctx = ui.ctx().clone();
-                    render(ui, &ctx, dark_mode, &snapshot, &state, 50.0, None);
+                    render(ui, &ctx, dark_mode, &snapshot, &state, 50.0, None, false);
                 });
             }
         }
+    }
+
+    #[test]
+    fn render_does_not_panic_when_dimmed() {
+        use crate::app::Location;
+
+        let resolved = ObserverLocationState::Resolved(Location {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_m: None,
+        });
+        let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
+
+        egui::__run_test_ui(|ui| {
+            let ctx = ui.ctx().clone();
+            render(ui, &ctx, true, &snapshot, &resolved, 50.0, None, true);
+        });
     }
 
     /// Runs `render` across three synthetic frames on the same `Context` --
@@ -629,7 +725,16 @@ mod tests {
         };
         let _ = ctx.run_ui(hover, |ui| {
             let ctx = ui.ctx().clone();
-            render(ui, &ctx, true, snapshot, observer_location, 50.0, None);
+            render(
+                ui,
+                &ctx,
+                true,
+                snapshot,
+                observer_location,
+                50.0,
+                None,
+                false,
+            );
         });
 
         let press = egui::RawInput {
@@ -643,7 +748,16 @@ mod tests {
         };
         let _ = ctx.run_ui(press, |ui| {
             let ctx = ui.ctx().clone();
-            render(ui, &ctx, true, snapshot, observer_location, 50.0, None);
+            render(
+                ui,
+                &ctx,
+                true,
+                snapshot,
+                observer_location,
+                50.0,
+                None,
+                false,
+            );
         });
 
         let release = egui::RawInput {
@@ -658,7 +772,16 @@ mod tests {
         let mut clicked_hex: Option<String> = None;
         let _ = ctx.run_ui(release, |ui| {
             let ctx = ui.ctx().clone();
-            clicked_hex = render(ui, &ctx, true, snapshot, observer_location, 50.0, None);
+            clicked_hex = render(
+                ui,
+                &ctx,
+                true,
+                snapshot,
+                observer_location,
+                50.0,
+                None,
+                false,
+            );
         });
         clicked_hex
     }

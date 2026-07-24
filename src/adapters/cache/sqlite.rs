@@ -87,6 +87,32 @@ impl SqliteCache {
     }
 }
 
+/// Maps one `SELECT`ed row to a `NormalizedAircraft` -- shared by
+/// `get_aircraft` and `get_all_aircraft` so their column-order/field-mapping
+/// can't drift out of sync with each other.
+fn row_to_aircraft(row: &rusqlite::Row<'_>) -> rusqlite::Result<NormalizedAircraft> {
+    Ok(NormalizedAircraft {
+        icao_hex: row.get(0)?,
+        callsign: row.get(1)?,
+        registration: row.get(2)?,
+        aircraft_type: row.get(3)?,
+        manufacturer: row.get(4)?,
+        operator: row.get(5)?,
+        origin: row.get(6)?,
+        destination: row.get(7)?,
+        airline: row.get(8)?,
+        latitude: row.get(9)?,
+        longitude: row.get(10)?,
+        altitude_ft: row.get(11)?,
+        ground_speed_kt: row.get(12)?,
+        vertical_speed_fpm: row.get(13)?,
+        heading_deg: row.get(14)?,
+        squawk: row.get(15)?,
+        category: row.get(16)?,
+        data_timestamp: row.get(17)?,
+    })
+}
+
 impl Cache for SqliteCache {
     fn upsert_aircraft(&self, aircraft: &NormalizedAircraft) -> Result<(), CacheError> {
         self.conn
@@ -131,30 +157,26 @@ impl Cache for SqliteCache {
                         squawk, category, data_timestamp
                  FROM aircraft_cache WHERE icao_hex = ?1",
                 params![icao_hex],
-                |row| {
-                    Ok(NormalizedAircraft {
-                        icao_hex: row.get(0)?,
-                        callsign: row.get(1)?,
-                        registration: row.get(2)?,
-                        aircraft_type: row.get(3)?,
-                        manufacturer: row.get(4)?,
-                        operator: row.get(5)?,
-                        origin: row.get(6)?,
-                        destination: row.get(7)?,
-                        airline: row.get(8)?,
-                        latitude: row.get(9)?,
-                        longitude: row.get(10)?,
-                        altitude_ft: row.get(11)?,
-                        ground_speed_kt: row.get(12)?,
-                        vertical_speed_fpm: row.get(13)?,
-                        heading_deg: row.get(14)?,
-                        squawk: row.get(15)?,
-                        category: row.get(16)?,
-                        data_timestamp: row.get(17)?,
-                    })
-                },
+                row_to_aircraft,
             )
             .optional()
+            .map_err(|e| CacheError::QueryFailed(e.to_string()))
+    }
+
+    fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT icao_hex, callsign, registration, aircraft_type, manufacturer,
+                        operator, origin, destination, airline, latitude, longitude,
+                        altitude_ft, ground_speed_kt, vertical_speed_fpm, heading_deg,
+                        squawk, category, data_timestamp
+                 FROM aircraft_cache",
+            )
+            .map_err(|e| CacheError::QueryFailed(e.to_string()))?;
+        stmt.query_map([], row_to_aircraft)
+            .map_err(|e| CacheError::QueryFailed(e.to_string()))?
+            .collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|e| CacheError::QueryFailed(e.to_string()))
     }
 }
@@ -240,6 +262,38 @@ mod tests {
         cache.upsert_aircraft(&aircraft).unwrap();
         let fetched = cache.get_aircraft("abc123").unwrap().unwrap();
         assert_eq!(fetched.data_timestamp, aircraft.data_timestamp);
+    }
+
+    #[test]
+    fn get_all_aircraft_on_an_empty_cache_returns_an_empty_vec_not_an_error() {
+        let cache = SqliteCache::open_in_memory();
+        assert_eq!(cache.get_all_aircraft().unwrap(), vec![]);
+    }
+
+    #[test]
+    fn get_all_aircraft_returns_every_distinct_upserted_aircraft() {
+        let cache = SqliteCache::open_in_memory();
+        let first = sample_aircraft("abc123");
+        let second = sample_aircraft("def456");
+        cache.upsert_aircraft(&first).unwrap();
+        cache.upsert_aircraft(&second).unwrap();
+
+        let mut all = cache.get_all_aircraft().unwrap();
+        all.sort_by(|a, b| a.icao_hex.cmp(&b.icao_hex));
+        assert_eq!(all, vec![first, second]);
+    }
+
+    #[test]
+    fn get_all_aircraft_reflects_upsert_semantics_not_duplicates() {
+        let cache = SqliteCache::open_in_memory();
+        let mut aircraft = sample_aircraft("abc123");
+        cache.upsert_aircraft(&aircraft).unwrap();
+        aircraft.callsign = Some("UAL999".to_string());
+        cache.upsert_aircraft(&aircraft).unwrap();
+
+        let all = cache.get_all_aircraft().unwrap();
+        assert_eq!(all.len(), 1, "an update should not produce a second row");
+        assert_eq!(all[0].callsign, Some("UAL999".to_string()));
     }
 
     #[test]

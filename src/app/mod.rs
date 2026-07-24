@@ -15,6 +15,17 @@ use crate::config::PredictionMode;
 use crate::domain::{self, NormalizedAircraft, Prediction};
 use crate::ports::{AircraftProvider, Cache, LocationError, LocationSource};
 
+/// How old a cached aircraft row can be and still be used as a
+/// provider-failure fallback (Story 3.4 code review decision). The cache
+/// itself has no eviction policy (Story 3.3) and `get_all_aircraft` returns
+/// every row regardless of age, so without this ceiling an aircraft cached
+/// weeks ago would be shown as "Stale -- showing cached data" exactly the
+/// same as one cached moments ago. 24 hours comfortably outlasts many
+/// consecutive failed polls at this app's existing 5-minute minimum refresh
+/// cadence (`MIN_REFRESH_INTERVAL_S` in `config.rs`) while still bounding how
+/// long genuinely old data keeps being presented as a usable fallback.
+const MAX_CACHE_FALLBACK_AGE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
+
 // Re-exported so `ui/` can depend on `app/`'s public API instead of
 // reaching into `ports/` directly (AD-1: "ui/ depends only on app/'s public
 // state/API -- never directly on adapters/ or ports/").
@@ -87,6 +98,23 @@ pub struct AircraftWithPrediction {
     pub prediction: Option<Prediction>,
 }
 
+/// How `app/` currently sources the published aircraft snapshot (AD-2) --
+/// the single value Main List, Compass View, and Aircraft Detail all read
+/// to show a persistent stale/offline banner, never inferred locally
+/// per-surface (Story 3.4).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DataSourceStatus {
+    /// The most recent poll fetched fresh data from the live provider.
+    Live,
+    /// The most recent poll's provider fetch failed, but the published
+    /// snapshot was refreshed from the local cache instead.
+    Stale,
+    /// The most recent poll's provider fetch failed and no cached data was
+    /// available (or the cache itself failed) -- the published snapshot is
+    /// whatever was already there, now definitely stale with no fallback.
+    Offline,
+}
+
 /// Holds the latest fetched aircraft snapshot behind shared state, and owns
 /// the background tokio-driven polling loop that keeps it fresh -- the
 /// concrete form of AD-5's "the app layer hands the UI a snapshot (channel
@@ -94,12 +122,16 @@ pub struct AircraftWithPrediction {
 /// via `snapshot_handle()`.
 pub struct AircraftStateManager {
     snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
+    data_source_status: Arc<Mutex<DataSourceStatus>>,
 }
 
 impl AircraftStateManager {
     pub fn new() -> Self {
         Self {
             snapshot: Arc::new(Mutex::new(Vec::new())),
+            // Nothing has been fetched yet -- `Offline` is more honest than
+            // `Live` as the pre-first-fetch default.
+            data_source_status: Arc::new(Mutex::new(DataSourceStatus::Offline)),
         }
     }
 
@@ -121,6 +153,21 @@ impl AircraftStateManager {
     /// double-locking).
     pub fn snapshot_handle(&self) -> Arc<Mutex<Vec<AircraftWithPrediction>>> {
         Arc::clone(&self.snapshot)
+    }
+
+    /// The most recently published `DataSourceStatus` (Story 3.4). Same
+    /// poison-recovery reasoning as `snapshot()`.
+    pub fn data_source_status(&self) -> DataSourceStatus {
+        *self
+            .data_source_status
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// A cheap `Arc::clone` of the internal status value, same reasoning as
+    /// `snapshot_handle()`.
+    pub fn data_source_status_handle(&self) -> Arc<Mutex<DataSourceStatus>> {
+        Arc::clone(&self.data_source_status)
     }
 
     /// Starts polling `provider` on its own dedicated OS thread running a
@@ -165,6 +212,7 @@ impl AircraftStateManager {
         C: Cache + Send + 'static,
     {
         let snapshot = Arc::clone(&self.snapshot);
+        let data_source_status = Arc::clone(&self.data_source_status);
         std::thread::spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -178,32 +226,29 @@ impl AircraftStateManager {
                     match provider.fetch(latitude, longitude, radius_km).await {
                         Ok(aircraft) => {
                             let count = aircraft.len();
-                            let with_predictions: Vec<AircraftWithPrediction> = aircraft
-                                .into_iter()
-                                .map(|aircraft| {
-                                    let prediction = match prediction_mode {
-                                        PredictionMode::Estimated => domain::predict(&aircraft),
-                                        PredictionMode::Off => None,
-                                    };
-                                    AircraftWithPrediction {
-                                        aircraft,
-                                        prediction,
-                                    }
-                                })
-                                .collect();
-                            // Publish the snapshot before touching the cache --
-                            // cache writes are synchronous SQLite I/O and
-                            // shouldn't delay how promptly freshly-fetched
-                            // aircraft become visible in the UI. Only clones
-                            // `with_predictions` when a cache is actually
-                            // configured, so the no-cache path (the common
-                            // case today, since main.rs falls back to `None`
-                            // on open failure) pays nothing extra.
+                            let with_predictions = to_predicted(aircraft, prediction_mode);
+                            // Only clones `with_predictions` when a cache is
+                            // actually configured, so the no-cache path (the
+                            // common case today, since main.rs falls back to
+                            // `None` on open failure) pays nothing extra.
                             let to_cache = cache.as_ref().map(|_| with_predictions.clone());
-                            *snapshot
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                with_predictions;
+                            // Both locks are acquired together and held for
+                            // the whole write -- a concurrent UI read (which
+                            // does the same pairing, see `ui/mod.rs`) can
+                            // never observe freshly-published aircraft data
+                            // paired with the *previous* cycle's status, or
+                            // vice versa. Snapshot is locked before status
+                            // everywhere in this function, matching order.
+                            {
+                                let mut snapshot_guard = snapshot
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                let mut status_guard = data_source_status
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                *snapshot_guard = with_predictions;
+                                *status_guard = DataSourceStatus::Live;
+                            }
                             log::info!("Fetched {count} aircraft from {}", provider.name());
                             if let (Some(cache), Some(to_cache)) = (&cache, to_cache) {
                                 for entry in &to_cache {
@@ -218,12 +263,86 @@ impl AircraftStateManager {
                         }
                         Err(err) => {
                             log::warn!("Aircraft fetch from {} failed: {err}", provider.name());
+                            // Fall back to the cache (AC #4): if it has data
+                            // no older than MAX_CACHE_FALLBACK_AGE_SECONDS,
+                            // that becomes the new snapshot and the status is
+                            // Stale. Otherwise the existing snapshot is left
+                            // untouched (never wiped to empty on a failure --
+                            // same "don't corrupt on error" precedent Story
+                            // 1.3's own provider-error test established) and
+                            // the status is Offline.
+                            let fallback = match &cache {
+                                Some(cache) => match cache.get_all_aircraft() {
+                                    Ok(cached) => {
+                                        let fresh_enough: Vec<NormalizedAircraft> = cached
+                                            .into_iter()
+                                            .filter(|aircraft| {
+                                                domain::data_age_seconds(aircraft)
+                                                    <= MAX_CACHE_FALLBACK_AGE_SECONDS
+                                            })
+                                            .collect();
+                                        (!fresh_enough.is_empty()).then_some(fresh_enough)
+                                    }
+                                    Err(cache_err) => {
+                                        log::warn!("Cache fallback also failed: {cache_err}");
+                                        None
+                                    }
+                                },
+                                None => None,
+                            };
+                            // Same paired-lock reasoning as the success branch above.
+                            let mut snapshot_guard = snapshot
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let mut status_guard = data_source_status
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            match fallback {
+                                Some(cached) => {
+                                    let with_predictions = to_predicted(cached, prediction_mode);
+                                    let count = with_predictions.len();
+                                    *snapshot_guard = with_predictions;
+                                    *status_guard = DataSourceStatus::Stale;
+                                    log::info!(
+                                        "Falling back to {count} cached aircraft after fetch failure"
+                                    );
+                                }
+                                None => {
+                                    *status_guard = DataSourceStatus::Offline;
+                                }
+                            }
                         }
                     }
                 }
             });
         });
     }
+}
+
+/// Maps freshly-fetched (or cache-recovered) `NormalizedAircraft` records
+/// into the published-snapshot shape, computing a `Prediction` per entry
+/// when `prediction_mode` is `Estimated` -- shared by `start_polling`'s
+/// success and cache-fallback paths so the exact same projection logic
+/// applies regardless of which one produced the raw records (a cached
+/// aircraft's last-known state is exactly what `predict` needs; this is
+/// not a special case).
+fn to_predicted(
+    aircraft: Vec<NormalizedAircraft>,
+    prediction_mode: PredictionMode,
+) -> Vec<AircraftWithPrediction> {
+    aircraft
+        .into_iter()
+        .map(|aircraft| {
+            let prediction = match prediction_mode {
+                PredictionMode::Estimated => domain::predict(&aircraft),
+                PredictionMode::Off => None,
+            };
+            AircraftWithPrediction {
+                aircraft,
+                prediction,
+            }
+        })
+        .collect()
 }
 
 impl Default for AircraftStateManager {
@@ -381,6 +500,33 @@ mod tests {
         }
     }
 
+    /// A provider whose outcome depends on the 0-indexed call number --
+    /// unlike `FakeProvider`'s fixed `fn() -> Result<...>` (always returns
+    /// the same outcome), this lets a test drive a specific *sequence* of
+    /// fetch outcomes across multiple poll cycles on one `start_polling`
+    /// run, needed to test transitions (e.g. a previously-populated
+    /// snapshot surviving a later failure, or status recovering to `Live`
+    /// after an outage) that a single-outcome provider can't reach.
+    struct CallCountedProvider {
+        calls: Arc<AtomicUsize>,
+        outcome_for_call: fn(usize) -> Result<Vec<NormalizedAircraft>, ProviderError>,
+    }
+
+    impl AircraftProvider for CallCountedProvider {
+        fn name(&self) -> &'static str {
+            "call-counted"
+        }
+        async fn fetch(
+            &self,
+            _latitude: f64,
+            _longitude: f64,
+            _radius_km: f64,
+        ) -> Result<Vec<NormalizedAircraft>, ProviderError> {
+            let call_number = self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            (self.outcome_for_call)(call_number)
+        }
+    }
+
     use crate::ports::CacheError;
 
     /// A `Cache` that always succeeds and does nothing -- for tests that
@@ -393,6 +539,9 @@ mod tests {
         }
         fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
             Ok(None)
+        }
+        fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
+            Ok(vec![])
         }
     }
 
@@ -414,6 +563,9 @@ mod tests {
         fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
             Ok(None)
         }
+        fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
+            Ok(vec![])
+        }
     }
 
     /// A `Cache` whose writes always fail -- for AC #4: a failing cache
@@ -427,6 +579,28 @@ mod tests {
         }
         fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
             Ok(None)
+        }
+        fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
+            Err(CacheError::QueryFailed("simulated failure".to_string()))
+        }
+    }
+
+    /// A `Cache` pre-seeded with data for `get_all_aircraft` to return --
+    /// unlike `RecordingCache` (which only records writes), this is a *read*
+    /// double for testing the provider-failure cache-fallback path.
+    struct SeededCache {
+        aircraft: Vec<NormalizedAircraft>,
+    }
+
+    impl Cache for SeededCache {
+        fn upsert_aircraft(&self, _aircraft: &NormalizedAircraft) -> Result<(), CacheError> {
+            Ok(())
+        }
+        fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
+            Ok(None)
+        }
+        fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
+            Ok(self.aircraft.clone())
         }
     }
 
@@ -643,5 +817,293 @@ mod tests {
             "snapshot should still update even though every cache write fails"
         );
         assert_eq!(manager.snapshot()[0].aircraft.icao_hex, "abc123");
+    }
+
+    #[test]
+    fn a_successful_fetch_sets_data_source_status_to_live() {
+        let manager = AircraftStateManager::new();
+        assert_eq!(manager.data_source_status(), DataSourceStatus::Offline);
+
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Ok(vec![sample_aircraft()]),
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "status should become Live after a successful fetch"
+        );
+    }
+
+    #[test]
+    fn a_fetch_failure_with_a_populated_cache_falls_back_to_it_and_sets_stale() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || Err(ProviderError::Unavailable),
+        };
+        let cache = SeededCache {
+            aircraft: vec![sample_aircraft()],
+        };
+        manager.start_polling(
+            provider,
+            Some(cache),
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "snapshot should be populated from the cache fallback"
+        );
+        assert_eq!(manager.snapshot()[0].aircraft.icao_hex, "abc123");
+        assert_eq!(manager.data_source_status(), DataSourceStatus::Stale);
+    }
+
+    #[test]
+    fn a_fetch_failure_with_only_cache_data_older_than_the_max_fallback_age_sets_offline_not_stale()
+    {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = FakeProvider {
+            calls: Arc::clone(&calls),
+            result: || Err(ProviderError::Unavailable),
+        };
+        let mut too_old = sample_aircraft();
+        too_old.data_timestamp = chrono::Utc::now()
+            - chrono::Duration::seconds(MAX_CACHE_FALLBACK_AGE_SECONDS as i64 + 1);
+        let cache = SeededCache {
+            aircraft: vec![too_old],
+        };
+        manager.start_polling(
+            provider,
+            Some(cache),
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 1,
+                Duration::from_secs(2)
+            ),
+            "fake provider should have been called at least once"
+        );
+        // Too old to count as usable fallback data -- same as if the cache
+        // were empty: snapshot stays untouched, status is Offline, not Stale.
+        assert!(manager.snapshot().is_empty());
+        assert_eq!(manager.data_source_status(), DataSourceStatus::Offline);
+    }
+
+    #[test]
+    fn a_fetch_failure_with_no_cache_configured_leaves_the_snapshot_untouched_and_sets_offline() {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = FakeProvider {
+            calls: Arc::clone(&calls),
+            result: || Err(ProviderError::Unavailable),
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 1,
+                Duration::from_secs(2)
+            ),
+            "fake provider should have been called at least once"
+        );
+        assert!(manager.snapshot().is_empty());
+        assert_eq!(manager.data_source_status(), DataSourceStatus::Offline);
+    }
+
+    #[test]
+    fn a_fetch_failure_with_an_erroring_cache_read_leaves_the_snapshot_untouched_and_sets_offline_without_panicking()
+     {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = FakeProvider {
+            calls: Arc::clone(&calls),
+            result: || Err(ProviderError::Unavailable),
+        };
+        manager.start_polling(
+            provider,
+            Some(FailingCache),
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 1,
+                Duration::from_secs(2)
+            ),
+            "fake provider should have been called at least once"
+        );
+        assert!(manager.snapshot().is_empty());
+        assert_eq!(manager.data_source_status(), DataSourceStatus::Offline);
+    }
+
+    /// A `CallCountedProvider` outcome function shared by the two tests
+    /// below: succeeds on the first call, fails on every call after that --
+    /// unlike the existing untouched-snapshot tests above (which start from
+    /// an already-empty snapshot, so "still empty" proves nothing about the
+    /// actual "leave the *existing* snapshot untouched" guarantee), this
+    /// gives a real, non-empty prior snapshot for the guarantee to be
+    /// meaningfully tested against.
+    fn succeed_once_then_fail(
+        call_number: usize,
+    ) -> Result<Vec<NormalizedAircraft>, ProviderError> {
+        if call_number == 0 {
+            Ok(vec![sample_aircraft()])
+        } else {
+            Err(ProviderError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn a_fetch_failure_with_no_cache_configured_leaves_a_previously_populated_snapshot_untouched() {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CallCountedProvider {
+            calls: Arc::clone(&calls),
+            outcome_for_call: succeed_once_then_fail,
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "first fetch should populate the snapshot"
+        );
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Offline,
+                Duration::from_secs(2)
+            ),
+            "a later failing fetch with no cache configured should set status to Offline"
+        );
+        // The guarantee under test: the snapshot from the first, successful
+        // fetch is still there -- not wiped -- even though a subsequent
+        // fetch failed with nothing to fall back to.
+        assert_eq!(manager.snapshot().len(), 1);
+        assert_eq!(manager.snapshot()[0].aircraft.icao_hex, "abc123");
+    }
+
+    #[test]
+    fn a_fetch_failure_with_an_erroring_cache_read_leaves_a_previously_populated_snapshot_untouched()
+     {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CallCountedProvider {
+            calls: Arc::clone(&calls),
+            outcome_for_call: succeed_once_then_fail,
+        };
+        manager.start_polling(
+            provider,
+            Some(FailingCache),
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
+            "first fetch should populate the snapshot"
+        );
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Offline,
+                Duration::from_secs(2)
+            ),
+            "a later failing fetch with an erroring cache should set status to Offline"
+        );
+        assert_eq!(manager.snapshot().len(), 1);
+        assert_eq!(manager.snapshot()[0].aircraft.icao_hex, "abc123");
+    }
+
+    #[test]
+    fn data_source_status_recovers_to_live_after_a_transient_failure() {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CallCountedProvider {
+            calls: Arc::clone(&calls),
+            outcome_for_call: |call_number| {
+                if call_number == 1 {
+                    Err(ProviderError::Unavailable)
+                } else {
+                    Ok(vec![sample_aircraft()])
+                }
+            },
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            0.0,
+            0.0,
+            50.0,
+            0.05,
+            PredictionMode::Off,
+        );
+
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "the first fetch should set status to Live"
+        );
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Offline,
+                Duration::from_secs(2)
+            ),
+            "the second, failing fetch (no cache configured) should set status to Offline"
+        );
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 3
+                    && manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "a third fetch succeeding again should recover status to Live, not stay stuck at Offline"
+        );
     }
 }

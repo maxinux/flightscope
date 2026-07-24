@@ -152,4 +152,9 @@ pub trait Cache {
     /// Looks up a previously-cached aircraft by ICAO Hex. `Ok(None)` means
     /// "not cached yet" -- not an error.
     fn get_aircraft(&self, icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError>;
+    /// Returns every currently-cached aircraft, in no particular order.
+    /// Story 3.4's provider-failure fallback needs the *whole* previously-seen
+    /// list to reconstitute a snapshot -- a per-key `get_aircraft` lookup
+    /// can't do that without already knowing every ICAO Hex to ask for.
+    fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError>;
 }

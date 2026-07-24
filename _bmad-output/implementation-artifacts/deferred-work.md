@@ -46,3 +46,14 @@
 ## Deferred from: code review of story-3-3-local-metadata-cache (2026-07-23)
 
 - **`AircraftStateManager::start_polling` has grown a new parameter in each of the last three stories and is now at 8 arguments** (suppressed via `#[allow(clippy::too_many_arguments)]`) [src/app/mod.rs] — deferred, a `PollConfig`-style params-struct refactor is reasonable, but Stories 3.4/3.5 are both expected to add more parameters here per this project's own established growth pattern; better to shape the refactor once their actual needs are known than guess the right grouping now.
+
+## Deferred from: code review of story-3-4-provider-failure-resilience (2026-07-23)
+
+- **Repeated full cache re-read + re-prediction on every failed poll tick** [src/app/mod.rs, `start_polling`'s `Err` branch] — no short-circuit skips the `get_all_aircraft`/`to_predicted` work when the cache content hasn't changed since the last failed tick; wasted I/O/CPU during an outage, not a functional bug, negligible at this app's realistic single-observer cache size. Revisit alongside a future cache-age/TTL policy if one is added.
+- **`status_banner` uses identical `accent_red` styling for both `Stale` and `Offline`** [src/ui/mod.rs] — no DESIGN.md token exists to guide a two-severity treatment, and this story's own AC #6 already disclosed finer-grained visual differentiation as out of scope; text alone currently distinguishes the two states.
+- **No `FlightScopeApp::ui()`-level integration test wiring `data_source_status` end-to-end** [src/ui/mod.rs] — pre-existing testing-style limitation across this entire file (same for `aircraft_snapshot`/`observer_location`); every existing test exercises individual rendering functions directly, not the full `App::ui()` call.
+- **AC #5's "banner renders above Detail panel/CentralPanel" spatial claim is structurally plausible but not empirically verified** [src/ui/mod.rs, `status_banner` call site] — already self-disclosed in the story's own Task 7 Completion Notes; the call order matches this file's own established `egui::Panel`/bare-widget composition idiom, but no automated or visual check confirms the rendered stacking order (no screenshot tooling was available in this review's sandbox either).
+
+## Deferred from: code review of story-3-5-offline-degradation (2026-07-23)
+
+- **Aircraft Detail's field label and value share the same `ink_secondary` color when dimmed** [src/ui/detail.rs, `field_row`] — `field_row`'s label is always `ink_secondary`; when `dimmed`, the value also becomes `ink_secondary` (AC #2 only specifies values swap `ink_primary`→`ink_secondary`, and doesn't address label/value contrast). Label and value text become visually indistinguishable exactly when the panel is showing stale/dropped data — a real legibility tradeoff, but it follows EXPERIENCE.md's literal token citation as written. Worth a future design pass (e.g. a distinct third tone for dimmed values).

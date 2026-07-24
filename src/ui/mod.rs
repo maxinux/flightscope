@@ -24,7 +24,7 @@ use eframe::egui;
 // adapters/ or ports/"). `AircraftWithPrediction` is `app/`-owned (Story
 // 3.1) for the same reason `ObserverLocationState` already is -- it's the
 // published-snapshot shape, not a domain/ports type.
-use crate::app::{AircraftWithPrediction, ObserverLocationState};
+use crate::app::{AircraftWithPrediction, DataSourceStatus, Location, ObserverLocationState};
 
 /// How often the UI polls the shared aircraft/location state for changes.
 /// eframe's default reactive repaint mode only repaints on OS/input events,
@@ -46,17 +46,41 @@ enum View {
     Compass,
 }
 
+/// A `RankedAircraft` paired with the observer position at the moment it was
+/// last actually seen live -- code review patch (Story 3.5): freezing both
+/// together, not just the aircraft, keeps derived fields that combine both
+/// (ETA overhead, Elevation Angle) consistent with AC #3's "all fields --
+/// frozen at the moment it was last actually seen" once rendered from
+/// `last_known_selected`, instead of silently recombining a frozen aircraft
+/// position with wherever the observer happens to be *now*.
+struct LastKnownSelection {
+    ranked: main_list::RankedAircraft,
+    observer: Location,
+}
+
 pub struct FlightScopeApp {
     dark_mode: bool,
     aircraft_snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
     observer_location: Arc<Mutex<ObserverLocationState>>,
+    data_source_status: Arc<Mutex<DataSourceStatus>>,
     detection_radius_km: f64,
     /// The aircraft currently shown in the Detail panel, if any. Ephemeral
     /// UI-local state (architecture AD-2's own "expanded panels" exemption)
     /// -- not `app/`-owned. If the selected aircraft disappears entirely
-    /// from the live snapshot, the panel auto-closes (Story 1.5 AC #7);
-    /// Story 3.5 later upgrades this to "stays open with last-known data."
+    /// from the live snapshot *and* nothing is retained in
+    /// `last_known_selected` either, the panel auto-closes (Story 1.5 AC
+    /// #7); otherwise Story 3.5 keeps it open showing last-known data.
     selected_icao_hex: Option<String>,
+    /// The last aircraft+observer pair actually seen live for
+    /// `selected_icao_hex` -- refreshed every frame it's found in the live
+    /// snapshot, and reused (with confidence forced to `Low`, see
+    /// `main_list::with_confidence_forced_to_low`) to keep Aircraft Detail
+    /// open once it drops out (Story 3.5, AC #3/#4). Only used as a fallback
+    /// when its `ranked.aircraft.icao_hex` still matches `selected_icao_hex`
+    /// (review patch -- prevents rendering a previous selection's frozen
+    /// data under a newly-selected identity). Same ephemeral UI-local state
+    /// exemption as `selected_icao_hex`.
+    last_known_selected: Option<LastKnownSelection>,
     /// Which central-panel surface is active. Ephemeral UI-local state, same
     /// AD-2 exemption as `selected_icao_hex` above.
     current_view: View,
@@ -68,8 +92,10 @@ impl Default for FlightScopeApp {
             dark_mode: true, // dark is the DESIGN.md default
             aircraft_snapshot: Arc::new(Mutex::new(Vec::new())),
             observer_location: Arc::new(Mutex::new(ObserverLocationState::Pending)),
+            data_source_status: Arc::new(Mutex::new(DataSourceStatus::Offline)),
             detection_radius_km: 50.0,
             selected_icao_hex: None,
+            last_known_selected: None,
             current_view: View::MainList,
         }
     }
@@ -80,6 +106,7 @@ impl FlightScopeApp {
         cc: &eframe::CreationContext<'_>,
         aircraft_snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
         observer_location: Arc<Mutex<ObserverLocationState>>,
+        data_source_status: Arc<Mutex<DataSourceStatus>>,
         detection_radius_km: f64,
     ) -> Self {
         let dark_mode = true; // dark is the DESIGN.md default
@@ -88,8 +115,10 @@ impl FlightScopeApp {
             dark_mode,
             aircraft_snapshot,
             observer_location,
+            data_source_status,
             detection_radius_km,
             selected_icao_hex: None,
+            last_known_selected: None,
             current_view: View::MainList,
         }
     }
@@ -130,11 +159,30 @@ impl eframe::App for FlightScopeApp {
         // Recovers from a poisoned lock rather than panicking, same
         // reasoning as `AircraftStateManager::snapshot()` -- a poisoned
         // mutex must not crash the render loop.
-        let snapshot = self
-            .aircraft_snapshot
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone();
+        //
+        // `aircraft_snapshot` and `data_source_status` are locked together,
+        // in the same order `start_polling` writes them (snapshot first,
+        // then status) -- reading them separately could observe a frame
+        // where freshly-published aircraft data is paired with the
+        // *previous* cycle's status, or vice versa, exactly the kind of
+        // "banner disagrees with data" mismatch this story exists to
+        // prevent.
+        let (snapshot, data_source_status) = {
+            let snapshot_guard = self
+                .aircraft_snapshot
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let status_guard = self
+                .data_source_status
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (snapshot_guard.clone(), *status_guard)
+        };
+        // Story 3.5 AC #1/#2: Main List, Compass View, and Aircraft Detail
+        // all dim their data from this single value -- never inferred
+        // locally per-surface, same principle already applied to the
+        // banner above.
+        let dimmed = data_source_status != DataSourceStatus::Live;
         let observer_location = self
             .observer_location
             .lock()
@@ -145,6 +193,8 @@ impl eframe::App for FlightScopeApp {
             ObserverLocationState::Resolved(observer) => Some(observer),
             _ => None,
         };
+
+        status_banner(ui, &top_panel_palette, data_source_status);
 
         // Detail panel must be added before the central panel -- panels
         // claim screen space in the order they're added, and the central
@@ -164,26 +214,74 @@ impl eframe::App for FlightScopeApp {
                 )
                 .into_iter()
                 .find(|entry| entry.aircraft.icao_hex == selected_hex)
+                .map(|ranked| (ranked, observer.clone()))
             });
 
-            match (found, observer_resolved) {
-                (Some(ranked), Some(observer)) => {
+            // Refresh the last-known snapshot (aircraft + the observer
+            // position at that moment) every frame the aircraft is still
+            // genuinely live -- Story 3.5's "sticky" retention only kicks in
+            // once it's actually gone. Freezing the observer alongside the
+            // aircraft (review patch) keeps ETA/Elevation Angle -- which
+            // combine both -- consistent once rendered from
+            // `last_known_selected`, instead of silently recombining a
+            // frozen aircraft position with wherever the observer is *now*.
+            if let Some((ranked, observer)) = &found {
+                self.last_known_selected = Some(LastKnownSelection {
+                    ranked: ranked.clone(),
+                    observer: observer.clone(),
+                });
+            }
+            let is_dropped = found.is_none();
+
+            // Prefer the live lookup; fall back to the last-known data
+            // (confidence forced to Low) instead of auto-closing (AC #3/#4)
+            // -- upgrades Story 1.5's AC #7, which auto-closed unconditionally.
+            // Only accept the fallback when it actually belongs to the
+            // *currently* selected aircraft (review patch) -- otherwise, on
+            // a selection change where the newly-selected hex isn't found
+            // on the very first frame it's looked up (a real race against
+            // the background poll thread's own cadence), this would
+            // silently render the *previous* selection's frozen data under
+            // the new identity.
+            let to_render = found.or_else(|| {
+                self.last_known_selected
+                    .as_ref()
+                    .filter(|last_known| last_known.ranked.aircraft.icao_hex == selected_hex)
+                    .map(|last_known| {
+                        (
+                            main_list::with_confidence_forced_to_low(last_known.ranked.clone()),
+                            last_known.observer.clone(),
+                        )
+                    })
+            });
+
+            match (to_render, observer_resolved) {
+                (Some((ranked, eta_observer)), Some(_)) => {
+                    let detail_dimmed = dimmed || is_dropped;
                     let close_clicked = detail::render(
                         ui,
                         self.dark_mode,
                         &ranked,
-                        observer.latitude,
-                        observer.longitude,
-                        observer.altitude_m,
+                        eta_observer.latitude,
+                        eta_observer.longitude,
+                        eta_observer.altitude_m,
+                        detail_dimmed,
                     );
                     if close_clicked {
                         self.selected_icao_hex = None;
+                        self.last_known_selected = None;
                     }
                 }
                 _ => {
-                    // Selected aircraft dropped out of range/the feed, or
-                    // location isn't resolved anymore -- auto-close (AC #7).
+                    // Nothing renderable either way (never actually seen
+                    // live before vanishing, or the only retained
+                    // last-known data belongs to a different, previously
+                    // selected aircraft), or the observer's own location
+                    // became unresolved -- that specific edge case is
+                    // unchanged from Story 1.5's original auto-close (AC #3
+                    // scope boundary).
                     self.selected_icao_hex = None;
+                    self.last_known_selected = None;
                 }
             }
         }
@@ -207,6 +305,7 @@ impl eframe::App for FlightScopeApp {
                             &observer_location,
                             self.detection_radius_km,
                             self.selected_icao_hex.as_deref(),
+                            dimmed,
                         );
                     });
                     clicked_hex
@@ -224,6 +323,7 @@ impl eframe::App for FlightScopeApp {
                         &observer_location,
                         self.detection_radius_km,
                         self.selected_icao_hex.as_deref(),
+                        dimmed,
                     )
                 }
             };
@@ -286,6 +386,44 @@ fn view_switcher(ui: &mut egui::Ui, palette: &theme::Palette, current_view: View
         });
 
     clicked_view
+}
+
+/// The persistent AD-2 status banner (AC #5): renders nothing for
+/// `DataSourceStatus::Live` (the common case shouldn't cost vertical space),
+/// a short `Stale`/`Offline` label otherwise. Single call site in `ui()`, the
+/// same "single-use helper stays inline, not a new file" precedent
+/// `view_switcher` above already established -- unlike `direction_callout.rs`
+/// /`confidence_badge.rs`, which each have multiple call sites.
+///
+/// No DESIGN.md token names a banner (confirmed by inspection) -- `accent_red`
+/// text/border on a `surface_overlay` background is a reasonable, disclosed
+/// default, following the same "no token exists, reuse an established theme
+/// color" *principle* Story 3.2's `confidence_badge.rs` already set --
+/// though that component's own actual treatment differs (a solid `accent_*`
+/// fill with `surface_base` text), since a badge and a full-width banner
+/// call for different visual weight.
+fn status_banner(ui: &mut egui::Ui, palette: &theme::Palette, status: DataSourceStatus) {
+    let label = match status {
+        DataSourceStatus::Live => return,
+        DataSourceStatus::Stale => "Stale — showing cached data",
+        DataSourceStatus::Offline => "Offline — no data source reachable",
+    };
+
+    egui::Frame::new()
+        .fill(palette.surface_overlay)
+        .stroke(egui::Stroke::new(1.0_f32, palette.accent_red))
+        .corner_radius(theme::rounding::SM)
+        .inner_margin(egui::Margin::symmetric(
+            theme::spacing::S3 as i8,
+            theme::spacing::S2 as i8,
+        ))
+        .show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .font(theme::font_id_ui())
+                    .color(palette.accent_red),
+            );
+        });
 }
 
 #[cfg(test)]
@@ -395,5 +533,29 @@ mod tests {
 
         let clicked_view = simulate_tab_click(&ctx, click_pos, View::MainList);
         assert_eq!(clicked_view, None);
+    }
+
+    #[test]
+    fn status_banner_does_not_panic_when_live() {
+        let palette = theme::Palette::for_theme(true);
+        egui::__run_test_ui(|ui| {
+            status_banner(ui, &palette, DataSourceStatus::Live);
+        });
+    }
+
+    #[test]
+    fn status_banner_does_not_panic_when_stale() {
+        let palette = theme::Palette::for_theme(true);
+        egui::__run_test_ui(|ui| {
+            status_banner(ui, &palette, DataSourceStatus::Stale);
+        });
+    }
+
+    #[test]
+    fn status_banner_does_not_panic_when_offline() {
+        let palette = theme::Palette::for_theme(false);
+        egui::__run_test_ui(|ui| {
+            status_banner(ui, &palette, DataSourceStatus::Offline);
+        });
     }
 }

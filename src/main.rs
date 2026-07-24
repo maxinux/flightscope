@@ -23,6 +23,7 @@ fn main() -> eframe::Result {
 
     let manager = AircraftStateManager::new();
     let aircraft_snapshot = manager.snapshot_handle();
+    let data_source_status = manager.data_source_status_handle();
     let observer_location: Arc<Mutex<ObserverLocationState>> =
         Arc::new(Mutex::new(ObserverLocationState::Pending));
 
@@ -64,6 +65,7 @@ fn main() -> eframe::Result {
                 cc,
                 aircraft_snapshot,
                 observer_location,
+                data_source_status,
                 detection_radius_km,
             )))
         }),
