@@ -9,6 +9,7 @@ use flightscope::adapters::location::{
 };
 use flightscope::adapters::providers::adsb_exchange::AdsbExchangeSource;
 use flightscope::adapters::providers::opensky::OpenSkySource;
+use flightscope::adapters::route::adsbdb::AdsbdbSource;
 use flightscope::app::{
     AircraftStateManager, LivePollParams, ObserverLocationState, resolve_location,
 };
@@ -35,6 +36,7 @@ fn main() -> eframe::Result {
     let manager = Arc::new(AircraftStateManager::new());
     let aircraft_snapshot = manager.snapshot_handle();
     let data_source_status = manager.data_source_status_handle();
+    let top_routes = manager.top_routes_handle();
     // `manager` now owns `observer_location` (Story 4.1 -- `app/` needs to
     // be its sole writer once Settings-driven changes can update it too),
     // rather than `main.rs` creating and separately threading its own copy.
@@ -78,6 +80,7 @@ fn main() -> eframe::Result {
                 aircraft_snapshot,
                 observer_location,
                 data_source_status,
+                top_routes,
                 manager,
                 config,
                 config_path,
@@ -133,10 +136,20 @@ fn resolve_and_start_polling(
             // for `AircraftProvider` instead of `LocationSource`.
             match config.provider {
                 Provider::AdsbExchange => {
-                    manager.start_polling(AdsbExchangeSource::new(), cache, params);
+                    manager.start_polling(
+                        AdsbExchangeSource::new(),
+                        cache,
+                        Some(AdsbdbSource::new()),
+                        params,
+                    );
                 }
                 Provider::OpenSky => {
-                    manager.start_polling(OpenSkySource::new(), cache, params);
+                    manager.start_polling(
+                        OpenSkySource::new(),
+                        cache,
+                        Some(AdsbdbSource::new()),
+                        params,
+                    );
                 }
             }
 

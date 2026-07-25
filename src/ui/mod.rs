@@ -11,10 +11,12 @@ mod compass;
 mod confidence_badge;
 mod detail;
 mod direction_callout;
+mod fids;
 mod main_list;
 mod settings;
 mod theme;
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,8 +28,8 @@ use eframe::egui;
 // 3.1) for the same reason `ObserverLocationState` already is -- it's the
 // published-snapshot shape, not a domain/ports type.
 use crate::app::{
-    AircraftStateManager, AircraftWithPrediction, DataSourceStatus, LivePollParams, Location,
-    ObserverLocationState,
+    self, AircraftStateManager, AircraftWithPrediction, DataSourceStatus, LivePollParams, Location,
+    ObserverLocationState, RankedAircraft, Route,
 };
 use crate::config::Config;
 
@@ -49,6 +51,7 @@ const STATE_POLL_INTERVAL: Duration = Duration::from_secs(1);
 enum View {
     MainList,
     Compass,
+    Fids,
 }
 
 /// A `RankedAircraft` paired with the observer position at the moment it was
@@ -59,7 +62,7 @@ enum View {
 /// `last_known_selected`, instead of silently recombining a frozen aircraft
 /// position with wherever the observer happens to be *now*.
 struct LastKnownSelection {
-    ranked: main_list::RankedAircraft,
+    ranked: RankedAircraft,
     observer: Location,
 }
 
@@ -84,6 +87,12 @@ pub struct FlightScopeApp {
     aircraft_snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
     observer_location: Arc<Mutex<ObserverLocationState>>,
     data_source_status: Arc<Mutex<DataSourceStatus>>,
+    /// Resolved routes for the current top `app::FIDS_TOP_N` aircraft,
+    /// keyed by `icao_hex` (Story 6.2) -- read the same "shared state,
+    /// unconditionally at the top of the frame" way `aircraft_snapshot`/
+    /// `data_source_status` already are, even though only the FIDS view
+    /// actually consumes it.
+    top_routes: Arc<Mutex<HashMap<String, Route>>>,
     /// Whether the Settings panel is open. Ephemeral UI-local state (AD-2's
     /// "expanded panels" exemption, same as `selected_icao_hex`) -- toggled
     /// by the persistent header entry point (EXPERIENCE.md IA), not a
@@ -121,6 +130,7 @@ impl Default for FlightScopeApp {
             aircraft_snapshot: Arc::new(Mutex::new(Vec::new())),
             observer_location: Arc::new(Mutex::new(ObserverLocationState::Pending)),
             data_source_status: Arc::new(Mutex::new(DataSourceStatus::Offline)),
+            top_routes: Arc::new(Mutex::new(HashMap::new())),
             settings_open: false,
             selected_icao_hex: None,
             last_known_selected: None,
@@ -136,6 +146,7 @@ impl FlightScopeApp {
         aircraft_snapshot: Arc<Mutex<Vec<AircraftWithPrediction>>>,
         observer_location: Arc<Mutex<ObserverLocationState>>,
         data_source_status: Arc<Mutex<DataSourceStatus>>,
+        top_routes: Arc<Mutex<HashMap<String, Route>>>,
         manager: Arc<AircraftStateManager>,
         config: Config,
         config_path: std::path::PathBuf,
@@ -148,6 +159,7 @@ impl FlightScopeApp {
             aircraft_snapshot,
             observer_location,
             data_source_status,
+            top_routes,
             settings_open: false,
             selected_icao_hex: None,
             last_known_selected: None,
@@ -196,7 +208,7 @@ impl eframe::App for FlightScopeApp {
         // *previous* cycle's status, or vice versa, exactly the kind of
         // "banner disagrees with data" mismatch this story exists to
         // prevent.
-        let (snapshot, data_source_status) = {
+        let (snapshot, data_source_status, top_routes) = {
             let snapshot_guard = self
                 .aircraft_snapshot
                 .lock()
@@ -205,7 +217,15 @@ impl eframe::App for FlightScopeApp {
                 .data_source_status
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            (snapshot_guard.clone(), *status_guard)
+            let top_routes_guard = self
+                .top_routes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            (
+                snapshot_guard.clone(),
+                *status_guard,
+                top_routes_guard.clone(),
+            )
         };
         // Story 3.5 AC #1/#2: Main List, Compass View, and Aircraft Detail
         // all dim their data from this single value -- never inferred
@@ -300,7 +320,7 @@ impl eframe::App for FlightScopeApp {
             // deliberate, acknowledged redundancy (see Dev Notes), not an
             // oversight.
             let found = observer_resolved.and_then(|observer| {
-                main_list::ranked_aircraft(
+                app::ranked_aircraft(
                     &snapshot,
                     observer.latitude,
                     observer.longitude,
@@ -423,6 +443,26 @@ impl eframe::App for FlightScopeApp {
                         self.config.units,
                     )
                 }
+                View::Fids => {
+                    ui.label(egui::RichText::new("FIDS").font(theme::font_id_heading()));
+                    ui.add_space(theme::spacing::S2);
+
+                    // No `ScrollArea` -- at most `app::FIDS_TOP_N` rows,
+                    // same fixed-region reasoning `View::Compass` already
+                    // uses. Doesn't feed `clicked_hex` (Story 6.2: FIDS rows
+                    // have no click/selection handling).
+                    fids::render(
+                        ui,
+                        self.config.dark_mode,
+                        &snapshot,
+                        &observer_location,
+                        self.config.detection_radius_km,
+                        &top_routes,
+                        dimmed,
+                        self.config.units,
+                    );
+                    None
+                }
             };
 
             if let Some(hex) = clicked_hex {
@@ -451,7 +491,11 @@ fn view_switcher(ui: &mut egui::Ui, palette: &theme::Palette, current_view: View
         .inner_margin(theme::spacing::S1 as i8)
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                for (view, label) in [(View::MainList, "List"), (View::Compass, "Compass")] {
+                for (view, label) in [
+                    (View::MainList, "List"),
+                    (View::Compass, "Compass"),
+                    (View::Fids, "FIDS"),
+                ] {
                     let active = view == current_view;
                     let (fill, text_color) = if active {
                         (palette.surface_overlay, palette.accent_amber)

@@ -1,19 +1,19 @@
 //! The Main List: nearby aircraft ranked by Visibility Score (FR1, FR2).
 //!
-//! `ranked_aircraft` is the testable core -- filtering, distance/bearing/
-//! score computation, and sorting are pure and unit-tested here without
-//! touching egui at all. Row rendering can't be meaningfully unit tested,
-//! same carve-out every prior story gave its own untestable seam (Geoclue's
-//! D-Bus I/O, ADS-B Exchange's live HTTP call) -- verified manually instead.
-
-use std::collections::HashSet;
+//! `app::ranked_aircraft` (relocated there in Story 6.2 so `app/`'s poll
+//! cycle can compute it too, AD-1) is the testable core -- filtering,
+//! distance/bearing/score computation, and sorting are pure and unit-tested
+//! without touching egui at all. Row rendering can't be meaningfully unit
+//! tested, same carve-out every prior story gave its own untestable seam
+//! (Geoclue's D-Bus I/O, ADS-B Exchange's live HTTP call) -- verified
+//! manually instead.
 
 use eframe::egui;
 
 // Depends on `app/`'s public API, not `ports::Location` directly (AD-1).
-use crate::app::{AircraftWithPrediction, ObserverLocationState};
+use crate::app::{self, AircraftWithPrediction, ObserverLocationState, RankedAircraft};
 use crate::config::Units;
-use crate::domain::{self, NormalizedAircraft};
+use crate::domain;
 
 use super::confidence_badge;
 use super::direction_callout;
@@ -26,89 +26,6 @@ const ROW_HEIGHT: f32 = 56.0;
 /// unspecified implementation detail ("direction (animate, don't snap) is a
 /// UX decision, exact timing is implementation detail").
 const RESORT_ANIMATION_SECONDS: f32 = 0.25;
-
-/// A `NormalizedAircraft` plus its computed distance/bearing/score relative
-/// to the observer -- everything a list row needs to render.
-#[derive(Debug, Clone)]
-pub struct RankedAircraft {
-    pub aircraft: NormalizedAircraft,
-    pub distance_km: f64,
-    pub bearing_deg: f64,
-    pub visibility_score: f64,
-    /// Rendered as a Confidence badge (Story 3.2) in `render_row` and
-    /// `render_top_ranked_callout` when present.
-    pub prediction: Option<domain::Prediction>,
-}
-
-/// Filters `snapshot` to aircraft within `detection_radius_km` (AC #1) and
-/// sorts descending by Visibility Score (AC #2) -- not raw distance.
-///
-/// `distance_km`/`bearing_deg` are computed from each entry's *effective*
-/// position -- the predicted position when one exists, else the raw fix
-/// (AC #2) -- so a delayed feed's displayed position and radius filtering
-/// both reflect the projection. `visibility_score` deliberately keeps using
-/// the *raw* position (`&entry.aircraft`) unchanged -- AC #7's explicit
-/// ranking/display boundary, not an inconsistency.
-///
-/// Deduplicates by `icao_hex`, keeping the first (i.e. after sorting, the
-/// highest-scored) occurrence -- a malformed provider record with a
-/// duplicate or empty hex would otherwise collide with another aircraft's
-/// row-animation `Id` (both keyed by `icao_hex`), fighting over one
-/// animated position.
-pub fn ranked_aircraft(
-    snapshot: &[AircraftWithPrediction],
-    observer_latitude: f64,
-    observer_longitude: f64,
-    detection_radius_km: f64,
-) -> Vec<RankedAircraft> {
-    let mut ranked: Vec<RankedAircraft> = snapshot
-        .iter()
-        .map(|entry| {
-            let (effective_latitude, effective_longitude) = entry
-                .prediction
-                .as_ref()
-                .map(|p| (p.predicted_latitude, p.predicted_longitude))
-                .unwrap_or((entry.aircraft.latitude, entry.aircraft.longitude));
-            let distance_km = domain::distance_km(
-                observer_latitude,
-                observer_longitude,
-                effective_latitude,
-                effective_longitude,
-            );
-            let bearing_deg = domain::bearing_deg(
-                observer_latitude,
-                observer_longitude,
-                effective_latitude,
-                effective_longitude,
-            );
-            let visibility_score = domain::visibility_score(
-                &entry.aircraft,
-                observer_latitude,
-                observer_longitude,
-                detection_radius_km,
-            );
-            RankedAircraft {
-                aircraft: entry.aircraft.clone(),
-                distance_km,
-                bearing_deg,
-                visibility_score,
-                prediction: entry.prediction.clone(),
-            }
-        })
-        .filter(|ranked| ranked.distance_km <= detection_radius_km)
-        .collect();
-
-    ranked.sort_by(|a, b| {
-        b.visibility_score
-            .partial_cmp(&a.visibility_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    let mut seen_hexes = HashSet::with_capacity(ranked.len());
-    ranked.retain(|entry| seen_hexes.insert(entry.aircraft.icao_hex.clone()));
-
-    ranked
-}
 
 /// Renders the Main List body inside `ui`. `Pending` is the Loading state;
 /// `Failed` is a distinct "location unavailable" state (not indistinguishable
@@ -143,7 +60,7 @@ pub fn render(
         ObserverLocationState::Resolved(observer) => observer,
     };
 
-    let ranked = ranked_aircraft(
+    let ranked = app::ranked_aircraft(
         aircraft_snapshot,
         observer.latitude,
         observer.longitude,
@@ -329,8 +246,9 @@ pub(super) fn render_empty_state(
 /// Story 3.5) so a regression in the dimming swap has a direct unit test to
 /// catch it, same "extract for testability" precedent `compass::marker_style`
 /// already established, rather than only the `render_does_not_panic_when_dimmed`
-/// smoke test covering this.
-fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::Color32 {
+/// smoke test covering this. `pub(super)` (Story 6.2) so `ui/fids.rs` can
+/// reuse it too, rather than a third duplicate of this same 4-line swap.
+pub(super) fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::Color32 {
     if dimmed {
         palette.ink_secondary
     } else {
@@ -440,6 +358,7 @@ fn render_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::NormalizedAircraft;
 
     fn sample_aircraft(icao_hex: &str, latitude: f64, longitude: f64) -> NormalizedAircraft {
         NormalizedAircraft {
@@ -487,12 +406,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_snapshot_returns_empty() {
-        let ranked = ranked_aircraft(&[], 0.0, 0.0, 50.0);
-        assert!(ranked.is_empty());
-    }
-
-    #[test]
     fn dimmed_ink_color_swaps_ink_primary_for_ink_secondary_only_when_dimmed() {
         let palette = theme::Palette::for_theme(true);
         assert_eq!(dimmed_ink_color(false, &palette), palette.ink_primary);
@@ -513,70 +426,6 @@ mod tests {
     }
 
     #[test]
-    fn filters_out_aircraft_beyond_detection_radius() {
-        // ~1.1 degrees latitude is ~122km -- well past a 50km radius.
-        let snapshot = vec![
-            entry(sample_aircraft("near", 0.05, 0.0)), // ~5.5km, within radius
-            entry(sample_aircraft("far", 1.1, 0.0)),   // ~122km, outside radius
-        ];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
-        assert_eq!(ranked.len(), 1);
-        assert_eq!(ranked[0].aircraft.icao_hex, "near");
-    }
-
-    #[test]
-    fn sorts_descending_by_visibility_score() {
-        let snapshot = vec![
-            entry(NormalizedAircraft {
-                altitude_ft: Some(900.0), // low -> low score
-                ..sample_aircraft("low", 0.05, 0.0)
-            }),
-            entry(NormalizedAircraft {
-                altitude_ft: Some(30_000.0), // high -> high score
-                ..sample_aircraft("high", 0.05, 0.0)
-            }),
-        ];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
-        assert_eq!(ranked.len(), 2);
-        assert_eq!(ranked[0].aircraft.icao_hex, "high");
-        assert_eq!(ranked[1].aircraft.icao_hex, "low");
-    }
-
-    #[test]
-    fn each_entry_carries_its_computed_distance_and_bearing() {
-        let snapshot = vec![entry(sample_aircraft("abc123", 1.0, 0.0))];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 200.0);
-        assert_eq!(ranked.len(), 1);
-        assert!((ranked[0].distance_km - 111.19).abs() < 0.1);
-        assert!(ranked[0].bearing_deg.abs() < 0.01, "due north");
-    }
-
-    #[test]
-    fn duplicate_icao_hex_is_deduplicated_keeping_the_highest_score() {
-        let snapshot = vec![
-            entry(NormalizedAircraft {
-                altitude_ft: Some(900.0), // low -> low score
-                ..sample_aircraft("dupe", 0.05, 0.0)
-            }),
-            entry(NormalizedAircraft {
-                altitude_ft: Some(30_000.0), // high -> high score
-                ..sample_aircraft("dupe", 0.05, 0.0)
-            }),
-        ];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
-        assert_eq!(
-            ranked.len(),
-            1,
-            "duplicate icao_hex should collapse to one row"
-        );
-        assert_eq!(
-            ranked[0].aircraft.altitude_ft,
-            Some(30_000.0),
-            "the higher-scored duplicate should survive"
-        );
-    }
-
-    #[test]
     fn the_one_prefers_the_selected_aircraft_when_present() {
         let snapshot = vec![
             entry(NormalizedAircraft {
@@ -588,7 +437,7 @@ mod tests {
                 ..sample_aircraft("other", 0.05, 0.0)
             }),
         ];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        let ranked = app::ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
         assert_eq!(the_one_icao_hex(&ranked, Some("other")), "other");
     }
 
@@ -604,14 +453,14 @@ mod tests {
                 ..sample_aircraft("other", 0.05, 0.0)
             }),
         ];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        let ranked = app::ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
         assert_eq!(the_one_icao_hex(&ranked, None), "top");
     }
 
     #[test]
     fn the_one_falls_back_to_top_ranked_when_selected_aircraft_is_gone() {
         let snapshot = vec![entry(sample_aircraft("top", 0.05, 0.0))];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        let ranked = app::ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
         assert_eq!(the_one_icao_hex(&ranked, Some("vanished")), "top");
     }
 
@@ -625,7 +474,7 @@ mod tests {
                 confidence: domain::PredictionConfidence::High,
             },
         )];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        let ranked = app::ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
         let original = ranked[0].clone();
 
         let downgraded = with_confidence_forced_to_low(ranked.into_iter().next().unwrap());
@@ -648,43 +497,11 @@ mod tests {
     #[test]
     fn with_confidence_forced_to_low_is_a_no_op_without_a_prediction() {
         let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        let ranked = app::ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
 
         let result = with_confidence_forced_to_low(ranked.into_iter().next().unwrap());
 
         assert!(result.prediction.is_none());
-    }
-
-    #[test]
-    fn a_prediction_determines_the_effective_distance_and_bearing_used_for_ranking() {
-        // Raw fix is due north at ~11km (well within a 50km radius), but the
-        // projected position is due east and just past the radius -- if
-        // `ranked_aircraft` used the raw position for distance/bearing (a
-        // regression back to pre-Story-3.1 behavior), this would incorrectly
-        // survive the radius filter and show a "due north" bearing. AC #2:
-        // the *effective* (predicted) position must drive both.
-        let raw = sample_aircraft("predicted", 0.1, 0.0); // ~11km due north
-        let prediction = domain::Prediction {
-            predicted_latitude: 0.0,
-            predicted_longitude: 0.5, // ~55km due east -- past the radius
-            confidence: domain::PredictionConfidence::High,
-        };
-        let snapshot = vec![entry_with_prediction(raw, prediction)];
-
-        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
-        assert!(
-            ranked.is_empty(),
-            "predicted position is past the radius, raw position is not -- \
-             the predicted position must be what's filtered on"
-        );
-
-        let ranked_wide = ranked_aircraft(&snapshot, 0.0, 0.0, 200.0);
-        assert_eq!(ranked_wide.len(), 1);
-        assert!(
-            (ranked_wide[0].bearing_deg - 90.0).abs() < 1.0,
-            "expected due east (predicted), got {}",
-            ranked_wide[0].bearing_deg
-        );
     }
 
     #[test]

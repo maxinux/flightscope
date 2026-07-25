@@ -79,6 +79,6 @@ development_status:
   epic-5-retrospective: optional
 
   epic-6: in-progress
-  6-1-route-lookup-adapter-local-route-cache: review
-  6-2-fids-top-5-flight-board: backlog
+  6-1-route-lookup-adapter-local-route-cache: done
+  6-2-fids-top-5-flight-board: review
   epic-6-retrospective: optional

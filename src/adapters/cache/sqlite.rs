@@ -214,6 +214,11 @@ fn row_to_route(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Route, DateTime<Ut
 
 impl RouteCache for SqliteCache {
     fn upsert_route(&self, callsign: &str, route: &Route) -> Result<(), RouteCacheError> {
+        // Trimmed to match `RouteLookup::lookup_route`'s own normalization
+        // -- without this, a caller keying the cache with a differently-
+        // padded callsign than the one used for the HTTP lookup would
+        // silently never hit the cache for that aircraft.
+        let callsign = callsign.trim();
         self.conn
             .execute(
                 "INSERT OR REPLACE INTO route_cache (
@@ -238,6 +243,7 @@ impl RouteCache for SqliteCache {
     }
 
     fn get_route(&self, callsign: &str) -> Result<Option<(Route, DateTime<Utc>)>, RouteCacheError> {
+        let callsign = callsign.trim();
         self.conn
             .query_row(
                 "SELECT origin_icao, origin_iata, origin_name,
@@ -428,6 +434,15 @@ mod tests {
         let cache = SqliteCache::open_in_memory();
         let route = sample_route();
         cache.upsert_route("UAL123", &route).unwrap();
+        let (fetched, _cached_at) = cache.get_route("UAL123").unwrap().unwrap();
+        assert_eq!(fetched, route);
+    }
+
+    #[test]
+    fn upsert_with_a_padded_callsign_is_found_by_get_with_the_trimmed_equivalent() {
+        let cache = SqliteCache::open_in_memory();
+        let route = sample_route();
+        cache.upsert_route("  UAL123  ", &route).unwrap();
         let (fetched, _cached_at) = cache.get_route("UAL123").unwrap().unwrap();
         assert_eq!(fetched, route);
     }

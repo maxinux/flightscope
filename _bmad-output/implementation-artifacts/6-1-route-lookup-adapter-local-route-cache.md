@@ -4,7 +4,7 @@ baseline_commit: 4be89fe93e21ec1e5ea2c9dc27a9cc591b071dbd
 
 # Story 6.1: Route Lookup Adapter + Local Route Cache
 
-Status: review
+Status: done
 
 <!-- Note: Validation is optional. Run validate-create-story for quality check before dev-story. -->
 
@@ -117,3 +117,15 @@ None -- no debugging blockers encountered; implementation proceeded task-by-task
 - `src/adapters/route/mod.rs` (new)
 - `src/adapters/route/adsbdb.rs` (new)
 - `src/adapters/cache/sqlite.rs` (modified)
+
+### Review Findings
+
+- [x] [Review][Patch] Vacuous 404-precedence test doesn't test what it claims [src/adapters/route/adsbdb.rs:179] — rewritten to `map_error_status_would_misclassify_404_as_unavailable_if_not_intercepted_first`, which actually exercises `map_error_status(NOT_FOUND)` and asserts the property that makes `lookup_route`'s dedicated pre-check necessary.
+- [x] [Review][Patch] `SqliteCache`'s `RouteCache` methods don't trim `callsign`, unlike `RouteLookup::lookup_route` [src/adapters/cache/sqlite.rs:216] — both `upsert_route`/`get_route` now trim `callsign` before use; added `upsert_with_a_padded_callsign_is_found_by_get_with_the_trimmed_equivalent`.
+- [x] [Review][Patch] `non_empty` checks trimmed emptiness but returns the untrimmed string [src/adapters/route/adsbdb.rs:150] — now returns the trimmed value; added `non_empty_trims_whitespace_off_a_non_empty_value`/`non_empty_maps_a_whitespace_only_value_to_none`.
+- [x] [Review][Patch] Callsign spliced unencoded into the request URL with no format guard [src/adapters/route/adsbdb.rs:86] — `lookup_route` now rejects any non-alphanumeric callsign as `NotFound` before building the URL, same no-network-call guard already used for empty callsigns; added `lookup_route_with_a_non_alphanumeric_callsign_returns_not_found_without_any_network_call`.
+- [x] [Review][Defer] Fallback `reqwest::Client::new()` has no timeout if the timeout-configured builder fails [src/adapters/route/adsbdb.rs:55] — deferred, pre-existing
+- [x] [Review][Defer] No end-to-end HTTP-path test for `lookup_route` (only pure helpers are unit-tested) [src/adapters/route/adsbdb.rs] — deferred, pre-existing
+- [x] [Review][Defer] `RouteCache`'s synchronous SQLite I/O vs. `RouteLookup`'s async trait shape [src/ports/mod.rs:252] — deferred, pre-existing
+- [x] [Review][Defer] `INSERT OR REPLACE` is delete-then-insert under SQLite, causing rowid churn [src/adapters/cache/sqlite.rs:219] — deferred, pre-existing
+- [x] [Review][Defer] `cached_at` round-trip test is a range check, not an exact-value round-trip [src/adapters/cache/sqlite.rs:436] — deferred, pre-existing

@@ -79,7 +79,12 @@ impl RouteLookup for AdsbdbSource {
 
     async fn lookup_route(&self, callsign: &str) -> Result<Route, RouteLookupError> {
         let trimmed = callsign.trim();
-        if trimmed.is_empty() {
+        // A real callsign is alphanumeric (ICAO/IATA convention); anything
+        // else -- including characters that would otherwise be spliced
+        // unencoded into the request URL below -- can't be a route we'd
+        // ever find, so it's rejected the same cheap, no-network-call way
+        // an empty callsign already is.
+        if trimmed.is_empty() || !trimmed.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err(RouteLookupError::NotFound);
         }
 
@@ -148,7 +153,9 @@ fn normalize(raw: RawFlightRoute) -> Result<Route, RouteLookupError> {
 }
 
 fn non_empty(value: Option<String>) -> Option<String> {
-    value.filter(|s| !s.trim().is_empty())
+    value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 #[cfg(test)]
@@ -176,8 +183,22 @@ mod tests {
     }
 
     #[test]
-    fn the_dedicated_404_check_precedes_the_generic_status_mapper() {
-        assert_eq!(reqwest::StatusCode::NOT_FOUND.as_u16(), 404);
+    fn map_error_status_would_misclassify_404_as_unavailable_if_not_intercepted_first() {
+        // Demonstrates why `lookup_route` must check for 404 *before* ever
+        // calling `map_error_status`: the generic mapper has no special
+        // case for it and would otherwise turn a common, expected "no
+        // route on record" outcome into a misleading `Unavailable` error.
+        assert!(matches!(
+            map_error_status(reqwest::StatusCode::NOT_FOUND),
+            Some(RouteLookupError::Unavailable)
+        ));
+    }
+
+    #[test]
+    fn lookup_route_with_a_non_alphanumeric_callsign_returns_not_found_without_any_network_call() {
+        let source = AdsbdbSource::new();
+        let result = block_on(source.lookup_route("UAL/123"));
+        assert!(matches!(result, Err(RouteLookupError::NotFound)));
     }
 
     #[test]
@@ -239,6 +260,19 @@ mod tests {
         };
         let route = normalize(raw).expect("route with no airline should still normalize");
         assert_eq!(route.airline_name, None);
+    }
+
+    #[test]
+    fn non_empty_trims_whitespace_off_a_non_empty_value() {
+        assert_eq!(
+            non_empty(Some("  KORD  ".to_string())),
+            Some("KORD".to_string())
+        );
+    }
+
+    #[test]
+    fn non_empty_maps_a_whitespace_only_value_to_none() {
+        assert_eq!(non_empty(Some("   ".to_string())), None);
     }
 
     #[test]

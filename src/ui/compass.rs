@@ -1,7 +1,7 @@
 //! Compass View (FR-13) -- nearby aircraft plotted around a compass rose
 //! centered on the observer, a spatial alternative to Main List's numeric
-//! ranking. Reuses `main_list::ranked_aircraft` and its Loading/Failed/Empty
-//! state renderers directly rather than reimplementing them.
+//! ranking. Reuses `app::ranked_aircraft` and `main_list`'s Loading/Failed/
+//! Empty state renderers directly rather than reimplementing them.
 //!
 //! **Explicit scope boundaries (not oversights):** a single hairline ring,
 //! not the mockup's three range rings with distance labels and 30° tick
@@ -13,7 +13,7 @@
 
 use eframe::egui;
 
-use crate::app::{AircraftWithPrediction, ObserverLocationState};
+use crate::app::{self, AircraftWithPrediction, ObserverLocationState};
 use crate::config::Units;
 use crate::domain;
 
@@ -67,7 +67,7 @@ pub fn render(
         ObserverLocationState::Resolved(observer) => observer,
     };
 
-    let ranked = main_list::ranked_aircraft(
+    let ranked = app::ranked_aircraft(
         aircraft_snapshot,
         observer.latitude,
         observer.longitude,
@@ -238,9 +238,8 @@ fn render_rose_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::Location;
+    use crate::app::{Location, RankedAircraft};
     use crate::domain::NormalizedAircraft;
-    use main_list::RankedAircraft;
 
     fn sample_aircraft(icao_hex: &str, latitude: f64, longitude: f64) -> NormalizedAircraft {
         NormalizedAircraft {

@@ -13,7 +13,9 @@ use std::time::Duration;
 
 use crate::config::PredictionMode;
 use crate::domain::{self, NormalizedAircraft, Prediction};
-use crate::ports::{AircraftProvider, Cache, LocationError, LocationSource};
+use crate::ports::{
+    AircraftProvider, Cache, LocationError, LocationSource, RouteCache, RouteLookup,
+};
 
 /// How old a cached aircraft row can be and still be used as a
 /// provider-failure fallback (Story 3.4 code review decision). The cache
@@ -26,10 +28,22 @@ use crate::ports::{AircraftProvider, Cache, LocationError, LocationSource};
 /// long genuinely old data keeps being presented as a usable fallback.
 const MAX_CACHE_FALLBACK_AGE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 
+/// How long a cached route stays fresh enough to skip a `RouteLookup` call
+/// (Story 6.2, AC #2/#3) -- Story 6.1's own AC #3 text set the direction
+/// ("routes for a scheduled-airline callsign rarely change flight-to-flight,
+/// so a multi-day cache lifetime is appropriate") but no exact number; 7
+/// days is a first-pass judgment call within that "multi-day" framing, the
+/// same "no formula specified" honesty this codebase already applies to
+/// `domain::visibility_score`/`domain::eta_overhead_minutes`.
+const ROUTE_CACHE_TTL_SECONDS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
+
 // Re-exported so `ui/` can depend on `app/`'s public API instead of
 // reaching into `ports/` directly (AD-1: "ui/ depends only on app/'s public
 // state/API -- never directly on adapters/ or ports/").
 pub use crate::ports::Location;
+// Same reasoning (Story 6.2) -- `ui/fids.rs` needs `Route` to read
+// `top_routes`, but must not import it from `ports/` directly.
+pub use crate::ports::Route;
 
 /// The observer's location as `app/` understands it. `ui/` reads this
 /// instead of a bare `Option<Location>` so a definitive resolution failure
@@ -98,6 +112,99 @@ pub struct AircraftWithPrediction {
     pub prediction: Option<Prediction>,
 }
 
+/// The number of top-ranked aircraft the FIDS view displays and the poll
+/// cycle resolves routes for (Story 6.2, AC #1/#2) -- a single named
+/// constant, not a magic number repeated in both places, so the two can
+/// never silently drift apart.
+pub const FIDS_TOP_N: usize = 5;
+
+/// A `NormalizedAircraft` plus its computed distance/bearing/score relative
+/// to the observer -- everything a list row needs to render. Lives in `app/`
+/// (not `ui/`, where it originated in Story 1.4) because Story 6.2's poll
+/// cycle needs to compute "top N by Visibility Score" itself (AC #2) to
+/// decide which aircraft to resolve routes for, and `ui/` may never be
+/// depended on by `app/` (AD-1: the dependency arrow points the other way).
+#[derive(Debug, Clone)]
+pub struct RankedAircraft {
+    pub aircraft: NormalizedAircraft,
+    pub distance_km: f64,
+    pub bearing_deg: f64,
+    pub visibility_score: f64,
+    /// Rendered as a Confidence badge (Story 3.2) by `ui/`'s row renderers
+    /// when present.
+    pub prediction: Option<Prediction>,
+}
+
+/// Filters `snapshot` to aircraft within `detection_radius_km` (AC #1) and
+/// sorts descending by Visibility Score (AC #2) -- not raw distance.
+///
+/// `distance_km`/`bearing_deg` are computed from each entry's *effective*
+/// position -- the predicted position when one exists, else the raw fix
+/// (AC #2) -- so a delayed feed's displayed position and radius filtering
+/// both reflect the projection. `visibility_score` deliberately keeps using
+/// the *raw* position (`&entry.aircraft`) unchanged -- AC #7's explicit
+/// ranking/display boundary, not an inconsistency.
+///
+/// Deduplicates by `icao_hex`, keeping the first (i.e. after sorting, the
+/// highest-scored) occurrence -- a malformed provider record with a
+/// duplicate or empty hex would otherwise collide with another aircraft's
+/// row-animation `Id` (both keyed by `icao_hex`), fighting over one
+/// animated position.
+pub fn ranked_aircraft(
+    snapshot: &[AircraftWithPrediction],
+    observer_latitude: f64,
+    observer_longitude: f64,
+    detection_radius_km: f64,
+) -> Vec<RankedAircraft> {
+    let mut ranked: Vec<RankedAircraft> = snapshot
+        .iter()
+        .map(|entry| {
+            let (effective_latitude, effective_longitude) = entry
+                .prediction
+                .as_ref()
+                .map(|p| (p.predicted_latitude, p.predicted_longitude))
+                .unwrap_or((entry.aircraft.latitude, entry.aircraft.longitude));
+            let distance_km = domain::distance_km(
+                observer_latitude,
+                observer_longitude,
+                effective_latitude,
+                effective_longitude,
+            );
+            let bearing_deg = domain::bearing_deg(
+                observer_latitude,
+                observer_longitude,
+                effective_latitude,
+                effective_longitude,
+            );
+            let visibility_score = domain::visibility_score(
+                &entry.aircraft,
+                observer_latitude,
+                observer_longitude,
+                detection_radius_km,
+            );
+            RankedAircraft {
+                aircraft: entry.aircraft.clone(),
+                distance_km,
+                bearing_deg,
+                visibility_score,
+                prediction: entry.prediction.clone(),
+            }
+        })
+        .filter(|ranked| ranked.distance_km <= detection_radius_km)
+        .collect();
+
+    ranked.sort_by(|a, b| {
+        b.visibility_score
+            .partial_cmp(&a.visibility_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut seen_hexes = std::collections::HashSet::with_capacity(ranked.len());
+    ranked.retain(|entry| seen_hexes.insert(entry.aircraft.icao_hex.clone()));
+
+    ranked
+}
+
 /// How `app/` currently sources the published aircraft snapshot (AD-2) --
 /// the single value Main List, Compass View, and Aircraft Detail all read
 /// to show a persistent stale/offline banner, never inferred locally
@@ -145,6 +252,15 @@ pub struct AircraftStateManager {
     data_source_status: Arc<Mutex<DataSourceStatus>>,
     observer_location: Arc<Mutex<ObserverLocationState>>,
     live_poll_params: Arc<Mutex<LivePollParams>>,
+    /// Resolved routes for exactly the current top `FIDS_TOP_N` aircraft by
+    /// Visibility Score, keyed by `icao_hex` (Story 6.2, AC #2) -- a
+    /// deliberately *separate*, narrower published value from `snapshot`,
+    /// not joined into `AircraftWithPrediction` itself, so route-lookup
+    /// traffic stays proportionate to what's actually displayed rather than
+    /// attempting a lookup for every aircraft in the full snapshot. Replaced
+    /// wholesale each poll cycle, not merged -- an aircraft that drops out
+    /// of the top N disappears from here too.
+    top_routes: Arc<Mutex<std::collections::HashMap<String, Route>>>,
     /// Wakes the polling loop's `tokio::select!` the moment
     /// `apply_settings_change` lands, so a shortened `refresh_interval_s`
     /// takes effect on the *next* fetch rather than waiting out however
@@ -173,6 +289,7 @@ impl AircraftStateManager {
                 refresh_interval_s: 300.0,
                 prediction_mode: PredictionMode::Off,
             })),
+            top_routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             settings_changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -210,6 +327,22 @@ impl AircraftStateManager {
     /// `snapshot_handle()`.
     pub fn data_source_status_handle(&self) -> Arc<Mutex<DataSourceStatus>> {
         Arc::clone(&self.data_source_status)
+    }
+
+    /// Resolved routes for the current top `FIDS_TOP_N` aircraft, keyed by
+    /// `icao_hex` (Story 6.2). Same poison-recovery reasoning as
+    /// `snapshot()`.
+    pub fn top_routes(&self) -> std::collections::HashMap<String, Route> {
+        self.top_routes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A cheap `Arc::clone` of the internal `top_routes` value, same
+    /// reasoning as `snapshot_handle()`.
+    pub fn top_routes_handle(&self) -> Arc<Mutex<std::collections::HashMap<String, Route>>> {
+        Arc::clone(&self.top_routes)
     }
 
     /// The current observer location, as `app/` understands it (Story 4.1
@@ -317,6 +450,17 @@ impl AircraftStateManager {
     /// (same "logged, loop simply ticks again" resilience shape the
     /// existing `Err(err) => ...` arm below already uses for provider
     /// failures).
+    ///
+    /// `cache`'s bound is `Cache + RouteCache` (Story 6.2), not just `Cache`
+    /// -- `SqliteCache` already implements both (Story 6.1: "the same
+    /// physical `cache.db`, just a second trait on it"), so the one existing
+    /// cache value serves both roles without a second connection. `route_lookup`
+    /// (`Option<L>`, same graceful-degradation precedent as `cache`) gates a
+    /// new per-cycle step (AC #2): for exactly the top `FIDS_TOP_N` aircraft
+    /// by Visibility Score, resolve (from cache if fresh, else via a live
+    /// lookup) and publish their routes to `top_routes` -- skipped entirely,
+    /// leaving `top_routes` untouched, unless *both* `cache` and
+    /// `route_lookup` are configured.
     /// Takes `initial_params` as one `LivePollParams` value (Story 4.1
     /// review-anticipated refactor -- this signature used to be 5 loose
     /// positional f64/enum arguments, flagged by Story 3.3's own code
@@ -329,10 +473,16 @@ impl AircraftStateManager {
     /// every tick afterward rather than closing over these initial values
     /// forever (which is what made no live reload possible before this
     /// story).
-    pub fn start_polling<P, C>(&self, provider: P, cache: Option<C>, initial_params: LivePollParams)
-    where
+    pub fn start_polling<P, C, L>(
+        &self,
+        provider: P,
+        cache: Option<C>,
+        route_lookup: Option<L>,
+        initial_params: LivePollParams,
+    ) where
         P: AircraftProvider + Send + 'static,
-        C: Cache + Send + 'static,
+        C: Cache + RouteCache + Send + 'static,
+        L: RouteLookup + Send + 'static,
     {
         *self
             .live_poll_params
@@ -342,6 +492,7 @@ impl AircraftStateManager {
         let snapshot = Arc::clone(&self.snapshot);
         let data_source_status = Arc::clone(&self.data_source_status);
         let live_poll_params = Arc::clone(&self.live_poll_params);
+        let top_routes = Arc::clone(&self.top_routes);
         let settings_changed = Arc::clone(&self.settings_changed);
         let initial_refresh_interval_s = initial_params.refresh_interval_s;
         std::thread::spawn(move || {
@@ -411,6 +562,16 @@ impl AircraftStateManager {
                             // common case today, since main.rs falls back to
                             // `None` on open failure) pays nothing extra.
                             let to_cache = cache.as_ref().map(|_| with_predictions.clone());
+                            // A second, independent clone for the route-
+                            // resolution step below (Story 6.2) -- `with_predictions`
+                            // itself is moved into `snapshot_guard` just below, so
+                            // this must be taken before that move, and only when
+                            // both `cache` and `route_lookup` are actually
+                            // configured (the step's own gating condition), same
+                            // "only clone when it'll actually be used" precedent
+                            // `to_cache` itself already established.
+                            let for_route_resolution = (cache.is_some() && route_lookup.is_some())
+                                .then(|| with_predictions.clone());
                             // Both locks are acquired together and held for
                             // the whole write -- a concurrent UI read (which
                             // does the same pairing, see `ui/mod.rs`) can
@@ -438,6 +599,73 @@ impl AircraftStateManager {
                                         );
                                     }
                                 }
+                            }
+                            // Story 6.2, AC #2: resolve routes for exactly
+                            // the current top `FIDS_TOP_N` aircraft by
+                            // Visibility Score -- gated on both `cache`
+                            // (doubling as `RouteCache`) and `route_lookup`
+                            // being configured; if either is missing, this
+                            // is skipped entirely and `top_routes` is left
+                            // untouched (same graceful-degradation
+                            // precedent `cache: Option<C>` already
+                            // established).
+                            if let (Some(cache), Some(route_lookup), Some(ranked_snapshot)) =
+                                (&cache, &route_lookup, for_route_resolution)
+                            {
+                                let ranked = ranked_aircraft(
+                                    &ranked_snapshot,
+                                    params.latitude,
+                                    params.longitude,
+                                    params.radius_km,
+                                );
+                                let mut resolved_routes = std::collections::HashMap::new();
+                                for entry in ranked.iter().take(FIDS_TOP_N) {
+                                    let Some(callsign) = entry.aircraft.callsign.as_deref() else {
+                                        continue;
+                                    };
+                                    let cached = cache.get_route(callsign).ok().flatten();
+                                    let fresh_enough =
+                                        cached.as_ref().is_some_and(|(_, cached_at)| {
+                                            (chrono::Utc::now() - *cached_at).num_milliseconds()
+                                                as f64
+                                                / 1000.0
+                                                < ROUTE_CACHE_TTL_SECONDS
+                                        });
+                                    let route = if fresh_enough {
+                                        cached.map(|(route, _)| route)
+                                    } else {
+                                        match route_lookup.lookup_route(callsign).await {
+                                            Ok(route) => {
+                                                if let Err(err) =
+                                                    cache.upsert_route(callsign, &route)
+                                                {
+                                                    log::warn!(
+                                                        "Failed to cache route for {callsign}: {err}"
+                                                    );
+                                                }
+                                                Some(route)
+                                            }
+                                            Err(err) => {
+                                                // `NotFound` is a common,
+                                                // expected outcome (Story
+                                                // 6.1 AC #2), not worth a
+                                                // warning-level log.
+                                                log::debug!(
+                                                    "Route lookup for {callsign} did not resolve: {err}"
+                                                );
+                                                None
+                                            }
+                                        }
+                                    };
+                                    if let Some(route) = route {
+                                        resolved_routes
+                                            .insert(entry.aircraft.icao_hex.clone(), route);
+                                    }
+                                }
+                                *top_routes
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                    resolved_routes;
                             }
                         }
                         Err(err) => {
@@ -534,6 +762,151 @@ impl Default for AircraftStateManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ranked_sample_aircraft(icao_hex: &str, latitude: f64, longitude: f64) -> NormalizedAircraft {
+        NormalizedAircraft {
+            icao_hex: icao_hex.to_string(),
+            callsign: None,
+            registration: None,
+            aircraft_type: None,
+            manufacturer: None,
+            operator: None,
+            origin: None,
+            destination: None,
+            airline: None,
+            latitude,
+            longitude,
+            altitude_ft: Some(10_000.0),
+            ground_speed_kt: None,
+            vertical_speed_fpm: None,
+            heading_deg: None,
+            squawk: None,
+            category: None,
+            data_timestamp: chrono::Utc::now(),
+        }
+    }
+
+    /// Wraps a `NormalizedAircraft` as an unpredicted snapshot entry --
+    /// most `ranked_aircraft` tests don't care about prediction, hence this
+    /// always-`None` convenience.
+    fn entry(aircraft: NormalizedAircraft) -> AircraftWithPrediction {
+        AircraftWithPrediction {
+            aircraft,
+            prediction: None,
+        }
+    }
+
+    fn entry_with_prediction(
+        aircraft: NormalizedAircraft,
+        prediction: Prediction,
+    ) -> AircraftWithPrediction {
+        AircraftWithPrediction {
+            aircraft,
+            prediction: Some(prediction),
+        }
+    }
+
+    #[test]
+    fn empty_snapshot_returns_empty() {
+        let ranked = ranked_aircraft(&[], 0.0, 0.0, 50.0);
+        assert!(ranked.is_empty());
+    }
+
+    #[test]
+    fn filters_out_aircraft_beyond_detection_radius() {
+        // ~1.1 degrees latitude is ~122km -- well past a 50km radius.
+        let snapshot = vec![
+            entry(ranked_sample_aircraft("near", 0.05, 0.0)), // ~5.5km, within radius
+            entry(ranked_sample_aircraft("far", 1.1, 0.0)),   // ~122km, outside radius
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(ranked.len(), 1);
+        assert_eq!(ranked[0].aircraft.icao_hex, "near");
+    }
+
+    #[test]
+    fn sorts_descending_by_visibility_score() {
+        let snapshot = vec![
+            entry(NormalizedAircraft {
+                altitude_ft: Some(900.0), // low -> low score
+                ..ranked_sample_aircraft("low", 0.05, 0.0)
+            }),
+            entry(NormalizedAircraft {
+                altitude_ft: Some(30_000.0), // high -> high score
+                ..ranked_sample_aircraft("high", 0.05, 0.0)
+            }),
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].aircraft.icao_hex, "high");
+        assert_eq!(ranked[1].aircraft.icao_hex, "low");
+    }
+
+    #[test]
+    fn each_entry_carries_its_computed_distance_and_bearing() {
+        let snapshot = vec![entry(ranked_sample_aircraft("abc123", 1.0, 0.0))];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 200.0);
+        assert_eq!(ranked.len(), 1);
+        assert!((ranked[0].distance_km - 111.19).abs() < 0.1);
+        assert!(ranked[0].bearing_deg.abs() < 0.01, "due north");
+    }
+
+    #[test]
+    fn duplicate_icao_hex_is_deduplicated_keeping_the_highest_score() {
+        let snapshot = vec![
+            entry(NormalizedAircraft {
+                altitude_ft: Some(900.0), // low -> low score
+                ..ranked_sample_aircraft("dupe", 0.05, 0.0)
+            }),
+            entry(NormalizedAircraft {
+                altitude_ft: Some(30_000.0), // high -> high score
+                ..ranked_sample_aircraft("dupe", 0.05, 0.0)
+            }),
+        ];
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert_eq!(
+            ranked.len(),
+            1,
+            "duplicate icao_hex should collapse to one row"
+        );
+        assert_eq!(
+            ranked[0].aircraft.altitude_ft,
+            Some(30_000.0),
+            "the higher-scored duplicate should survive"
+        );
+    }
+
+    #[test]
+    fn a_prediction_determines_the_effective_distance_and_bearing_used_for_ranking() {
+        // Raw fix is due north at ~11km (well within a 50km radius), but the
+        // projected position is due east and just past the radius -- if
+        // `ranked_aircraft` used the raw position for distance/bearing (a
+        // regression back to pre-Story-3.1 behavior), this would incorrectly
+        // survive the radius filter and show a "due north" bearing. AC #2:
+        // the *effective* (predicted) position must drive both.
+        let raw = ranked_sample_aircraft("predicted", 0.1, 0.0); // ~11km due north
+        let prediction = Prediction {
+            predicted_latitude: 0.0,
+            predicted_longitude: 0.5, // ~55km due east -- past the radius
+            confidence: domain::PredictionConfidence::High,
+        };
+        let snapshot = vec![entry_with_prediction(raw, prediction)];
+
+        let ranked = ranked_aircraft(&snapshot, 0.0, 0.0, 50.0);
+        assert!(
+            ranked.is_empty(),
+            "predicted position is past the radius, raw position is not -- \
+             the predicted position must be what's filtered on"
+        );
+
+        let ranked_wide = ranked_aircraft(&snapshot, 0.0, 0.0, 200.0);
+        assert_eq!(ranked_wide.len(), 1);
+        assert!(
+            (ranked_wide[0].bearing_deg - 90.0).abs() < 1.0,
+            "expected due east (predicted), got {}",
+            ranked_wide[0].bearing_deg
+        );
+    }
 
     struct FakeSource {
         name: &'static str,
@@ -735,7 +1108,21 @@ mod tests {
         }
     }
 
-    use crate::ports::CacheError;
+    use crate::ports::{CacheError, RouteCacheError, RouteLookupError};
+
+    /// A `RouteLookup` that always returns `NotFound` -- for tests that
+    /// aren't about route behavior and shouldn't need a real one, same
+    /// "neutral double" role `NoOpCache` plays for `Cache`.
+    struct NoOpRouteLookup;
+
+    impl RouteLookup for NoOpRouteLookup {
+        fn name(&self) -> &'static str {
+            "noop"
+        }
+        async fn lookup_route(&self, _callsign: &str) -> Result<Route, RouteLookupError> {
+            Err(RouteLookupError::NotFound)
+        }
+    }
 
     /// A `Cache` that always succeeds and does nothing -- for tests that
     /// aren't about cache behavior and shouldn't need a real one.
@@ -753,11 +1140,28 @@ mod tests {
         }
     }
 
-    /// A `Cache` that records every `upsert_aircraft` call's argument,
-    /// mirroring `FakeProvider`'s own `calls: Arc<AtomicUsize>` counting
-    /// precedent, but recording the actual data instead of just a count.
+    // Trivial `RouteCache` impl purely to satisfy `start_polling`'s widened
+    // `C: Cache + RouteCache` bound (Story 6.2) -- this double is never
+    // used in a route-behavior test.
+    impl RouteCache for NoOpCache {
+        fn upsert_route(&self, _callsign: &str, _route: &Route) -> Result<(), RouteCacheError> {
+            Ok(())
+        }
+        fn get_route(
+            &self,
+            _callsign: &str,
+        ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError> {
+            Ok(None)
+        }
+    }
+
+    /// A `Cache` that records every `upsert_aircraft`/`upsert_route` call's
+    /// argument, mirroring `FakeProvider`'s own `calls: Arc<AtomicUsize>`
+    /// counting precedent, but recording the actual data instead of just a
+    /// count.
     struct RecordingCache {
         upserted: Arc<Mutex<Vec<NormalizedAircraft>>>,
+        upserted_routes: Arc<Mutex<Vec<(String, Route)>>>,
     }
 
     impl Cache for RecordingCache {
@@ -773,6 +1177,22 @@ mod tests {
         }
         fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
             Ok(vec![])
+        }
+    }
+
+    impl RouteCache for RecordingCache {
+        fn upsert_route(&self, callsign: &str, route: &Route) -> Result<(), RouteCacheError> {
+            self.upserted_routes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((callsign.to_string(), route.clone()));
+            Ok(())
+        }
+        fn get_route(
+            &self,
+            _callsign: &str,
+        ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError> {
+            Ok(None)
         }
     }
 
@@ -793,6 +1213,22 @@ mod tests {
         }
     }
 
+    impl RouteCache for FailingCache {
+        fn upsert_route(&self, _callsign: &str, _route: &Route) -> Result<(), RouteCacheError> {
+            Err(RouteCacheError::QueryFailed(
+                "simulated failure".to_string(),
+            ))
+        }
+        fn get_route(
+            &self,
+            _callsign: &str,
+        ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError> {
+            Err(RouteCacheError::QueryFailed(
+                "simulated failure".to_string(),
+            ))
+        }
+    }
+
     /// A `Cache` pre-seeded with data for `get_all_aircraft` to return --
     /// unlike `RecordingCache` (which only records writes), this is a *read*
     /// double for testing the provider-failure cache-fallback path.
@@ -809,6 +1245,18 @@ mod tests {
         }
         fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
             Ok(self.aircraft.clone())
+        }
+    }
+
+    impl RouteCache for SeededCache {
+        fn upsert_route(&self, _callsign: &str, _route: &Route) -> Result<(), RouteCacheError> {
+            Ok(())
+        }
+        fn get_route(
+            &self,
+            _callsign: &str,
+        ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError> {
+            Ok(None)
         }
     }
 
@@ -875,6 +1323,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -896,6 +1345,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -928,6 +1378,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Estimated),
         );
 
@@ -948,6 +1399,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -974,8 +1426,14 @@ mod tests {
         let upserted = Arc::new(Mutex::new(Vec::new()));
         let cache = RecordingCache {
             upserted: Arc::clone(&upserted),
+            upserted_routes: Arc::new(Mutex::new(Vec::new())),
         };
-        manager.start_polling(provider, Some(cache), test_params(PredictionMode::Off));
+        manager.start_polling(
+            provider,
+            Some(cache),
+            Option::<NoOpRouteLookup>::None,
+            test_params(PredictionMode::Off),
+        );
 
         assert!(
             wait_until(
@@ -1004,6 +1462,7 @@ mod tests {
         manager.start_polling(
             provider,
             Some(FailingCache),
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1026,6 +1485,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1048,7 +1508,12 @@ mod tests {
         let cache = SeededCache {
             aircraft: vec![sample_aircraft()],
         };
-        manager.start_polling(provider, Some(cache), test_params(PredictionMode::Off));
+        manager.start_polling(
+            provider,
+            Some(cache),
+            Option::<NoOpRouteLookup>::None,
+            test_params(PredictionMode::Off),
+        );
 
         assert!(
             wait_until(|| !manager.snapshot().is_empty(), Duration::from_secs(2)),
@@ -1073,7 +1538,12 @@ mod tests {
         let cache = SeededCache {
             aircraft: vec![too_old],
         };
-        manager.start_polling(provider, Some(cache), test_params(PredictionMode::Off));
+        manager.start_polling(
+            provider,
+            Some(cache),
+            Option::<NoOpRouteLookup>::None,
+            test_params(PredictionMode::Off),
+        );
 
         assert!(
             wait_until(
@@ -1099,6 +1569,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1125,6 +1596,7 @@ mod tests {
         manager.start_polling(
             provider,
             Some(FailingCache),
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1167,6 +1639,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1200,6 +1673,7 @@ mod tests {
         manager.start_polling(
             provider,
             Some(FailingCache),
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1235,6 +1709,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1272,6 +1747,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             LivePollParams {
                 latitude: 1.0,
                 longitude: 2.0,
@@ -1319,6 +1795,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1360,6 +1837,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             LivePollParams {
                 latitude: 0.0,
                 longitude: 0.0,
@@ -1412,6 +1890,7 @@ mod tests {
         manager.start_polling(
             provider,
             Option::<NoOpCache>::None,
+            Option::<NoOpRouteLookup>::None,
             LivePollParams {
                 latitude: 1.0,
                 longitude: 2.0,
@@ -1443,5 +1922,448 @@ mod tests {
         );
         let last_call = *calls.lock().unwrap().last().unwrap();
         assert_eq!(last_call, (9.0, 10.0, 10.0));
+    }
+
+    // -- Story 6.2: route-resolution step tests --
+
+    fn sample_route() -> Route {
+        Route {
+            origin_icao: "PANC".to_string(),
+            origin_iata: Some("ANC".to_string()),
+            origin_name: "Ted Stevens Anchorage International Airport".to_string(),
+            destination_icao: "KORD".to_string(),
+            destination_iata: Some("ORD".to_string()),
+            destination_name: "Chicago O'Hare International Airport".to_string(),
+            airline_name: Some("United Airlines".to_string()),
+        }
+    }
+
+    fn sample_aircraft_with_optional_callsign(
+        icao_hex: &str,
+        callsign: Option<&str>,
+    ) -> NormalizedAircraft {
+        let mut aircraft = sample_aircraft();
+        aircraft.icao_hex = icao_hex.to_string();
+        aircraft.callsign = callsign.map(|s| s.to_string());
+        // `sample_aircraft()`'s own fixed (1.0, 2.0) is ~248km from
+        // `test_params`'s (0.0, 0.0) observer -- well past its 50km radius,
+        // so `ranked_aircraft` (unlike the raw, unfiltered `snapshot`) would
+        // filter it out entirely. ~5.5km keeps it within radius, matching
+        // `ui/main_list.rs`'s own test convention for the same reason.
+        aircraft.latitude = 0.05;
+        aircraft.longitude = 0.0;
+        aircraft
+    }
+
+    /// A `RouteLookup` that records every callsign it was asked to look up,
+    /// and answers via a configurable, non-capturing `fn` pointer -- same
+    /// "record calls, configurable fixed result" shape `FakeProvider`
+    /// already established for `AircraftProvider`.
+    struct FakeRouteLookup {
+        queried: Arc<Mutex<Vec<String>>>,
+        result: fn(&str) -> Result<Route, RouteLookupError>,
+    }
+
+    impl RouteLookup for FakeRouteLookup {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn lookup_route(&self, callsign: &str) -> Result<Route, RouteLookupError> {
+            self.queried
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(callsign.to_string());
+            (self.result)(callsign)
+        }
+    }
+
+    /// A `RouteLookup` that panics if ever called -- mirrors this file's
+    /// own `PanicsIfCalled` (for `LocationSource`) used the same way: prove
+    /// a code path is *not* reachable. Unlike `PanicsIfCalled` (called
+    /// synchronously on the test's own thread, so a panic there directly
+    /// fails the test), this runs on `start_polling`'s spawned background
+    /// thread -- a panic there kills that thread silently rather than
+    /// failing the test directly, so tests using this double instead assert
+    /// on the *expected*, cache-hit-only outcome (e.g. `top_routes` getting
+    /// populated); if the lookup path were wrongly taken, the panic would
+    /// kill the polling thread before `top_routes` is ever set, and the
+    /// assertion would time out and fail instead.
+    struct PanicsIfLookupCalled;
+
+    impl RouteLookup for PanicsIfLookupCalled {
+        fn name(&self) -> &'static str {
+            "panics_if_called"
+        }
+        async fn lookup_route(&self, _callsign: &str) -> Result<Route, RouteLookupError> {
+            panic!("route_lookup should not be called when a fresh cache entry exists");
+        }
+    }
+
+    /// A `Cache`+`RouteCache` double whose `get_route` returns pre-seeded
+    /// per-callsign entries (or `None`), and records every `upsert_route`
+    /// call -- for testing the route-resolution step's TTL/cache-hit/
+    /// cache-miss branches. Aircraft-cache methods are no-ops; never used in
+    /// an aircraft-cache-behavior test.
+    struct RouteAwareCache {
+        seeded: Mutex<std::collections::HashMap<String, (Route, chrono::DateTime<chrono::Utc>)>>,
+        upserted_routes: Arc<Mutex<Vec<(String, Route)>>>,
+    }
+
+    impl RouteAwareCache {
+        fn empty() -> Self {
+            Self {
+                seeded: Mutex::new(std::collections::HashMap::new()),
+                upserted_routes: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl Cache for RouteAwareCache {
+        fn upsert_aircraft(&self, _aircraft: &NormalizedAircraft) -> Result<(), CacheError> {
+            Ok(())
+        }
+        fn get_aircraft(&self, _icao_hex: &str) -> Result<Option<NormalizedAircraft>, CacheError> {
+            Ok(None)
+        }
+        fn get_all_aircraft(&self) -> Result<Vec<NormalizedAircraft>, CacheError> {
+            Ok(vec![])
+        }
+    }
+
+    impl RouteCache for RouteAwareCache {
+        fn upsert_route(&self, callsign: &str, route: &Route) -> Result<(), RouteCacheError> {
+            self.upserted_routes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((callsign.to_string(), route.clone()));
+            Ok(())
+        }
+        fn get_route(
+            &self,
+            callsign: &str,
+        ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError> {
+            Ok(self
+                .seeded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(callsign)
+                .cloned())
+        }
+    }
+
+    fn six_aircraft_with_ascending_altitude() -> Vec<NormalizedAircraft> {
+        (0..6)
+            .map(|i| {
+                let mut aircraft = sample_aircraft_with_optional_callsign(
+                    &format!("ac{i}"),
+                    Some(&format!("CS{i}")),
+                );
+                // Strictly increasing altitude (within the 0..40_000 range
+                // `domain::visibility_score`'s altitude component doesn't
+                // clamp-ceiling at) -> strictly increasing Visibility Score,
+                // so ranking is deterministic: CS5 highest, CS0 lowest.
+                aircraft.altitude_ft = Some(6_000.0 * (i as f64 + 1.0));
+                aircraft
+            })
+            .collect()
+    }
+
+    fn six_aircraft_result() -> Result<Vec<NormalizedAircraft>, ProviderError> {
+        Ok(six_aircraft_with_ascending_altitude())
+    }
+
+    fn always_resolves_to_sample_route(_callsign: &str) -> Result<Route, RouteLookupError> {
+        Ok(sample_route())
+    }
+
+    #[test]
+    fn route_resolution_only_queries_the_top_fids_top_n_callsigns() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: six_aircraft_result,
+        };
+        let queried = Arc::new(Mutex::new(Vec::new()));
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::clone(&queried),
+            result: always_resolves_to_sample_route,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || (1..=5).all(|i| queried.lock().unwrap().contains(&format!("CS{i}"))),
+                Duration::from_secs(2)
+            ),
+            "every top-5-ranked (by altitude/Visibility Score) callsign should be queried"
+        );
+        assert!(
+            !queried.lock().unwrap().contains(&"CS0".to_string()),
+            "the 6th-ranked (lowest-altitude) callsign should never be queried"
+        );
+    }
+
+    #[test]
+    fn route_resolution_skips_an_aircraft_with_no_callsign_without_a_lookup_call() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || {
+                Ok(vec![
+                    sample_aircraft_with_optional_callsign("has_callsign", Some("UAL123")),
+                    sample_aircraft_with_optional_callsign("no_callsign", None),
+                ])
+            },
+        };
+        let queried = Arc::new(Mutex::new(Vec::new()));
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::clone(&queried),
+            result: always_resolves_to_sample_route,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || !queried.lock().unwrap().is_empty(),
+                Duration::from_secs(2)
+            ),
+            "the callsigned aircraft's route should be queried"
+        );
+        assert!(
+            queried.lock().unwrap().iter().all(|c| c == "UAL123"),
+            "the callsign-less aircraft should never be queried"
+        );
+    }
+
+    #[test]
+    fn route_resolution_with_a_fresh_cached_route_never_calls_route_lookup() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || {
+                Ok(vec![sample_aircraft_with_optional_callsign(
+                    "abc123",
+                    Some("UAL123"),
+                )])
+            },
+        };
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("UAL123".to_string(), (sample_route(), chrono::Utc::now()));
+        let cache = RouteAwareCache {
+            seeded: Mutex::new(seeded),
+            upserted_routes: Arc::new(Mutex::new(Vec::new())),
+        };
+        manager.start_polling(
+            provider,
+            Some(cache),
+            Some(PanicsIfLookupCalled),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.top_routes().contains_key("abc123"),
+                Duration::from_secs(2)
+            ),
+            "a fresh cached route should populate top_routes without ever calling route_lookup \
+             (which would panic and silently kill the polling thread, leaving top_routes empty \
+             and this assertion timing out instead)"
+        );
+        assert_eq!(manager.top_routes().get("abc123"), Some(&sample_route()));
+    }
+
+    #[test]
+    fn route_resolution_with_an_expired_cached_route_calls_route_lookup_and_upserts_the_result() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || {
+                Ok(vec![sample_aircraft_with_optional_callsign(
+                    "abc123",
+                    Some("UAL123"),
+                )])
+            },
+        };
+        let mut seeded = std::collections::HashMap::new();
+        let expired_at =
+            chrono::Utc::now() - chrono::Duration::seconds(ROUTE_CACHE_TTL_SECONDS as i64 + 1);
+        seeded.insert("UAL123".to_string(), (sample_route(), expired_at));
+        let upserted_routes = Arc::new(Mutex::new(Vec::new()));
+        let cache = RouteAwareCache {
+            seeded: Mutex::new(seeded),
+            upserted_routes: Arc::clone(&upserted_routes),
+        };
+        let queried = Arc::new(Mutex::new(Vec::new()));
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::clone(&queried),
+            result: always_resolves_to_sample_route,
+        };
+        manager.start_polling(
+            provider,
+            Some(cache),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || !upserted_routes.lock().unwrap().is_empty(),
+                Duration::from_secs(2)
+            ),
+            "an expired cache entry should trigger a fresh lookup and re-upsert"
+        );
+        assert!(queried.lock().unwrap().contains(&"UAL123".to_string()));
+    }
+
+    #[test]
+    fn route_resolution_with_a_lookup_error_does_not_panic_and_produces_no_top_routes_entry() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || {
+                Ok(vec![sample_aircraft_with_optional_callsign(
+                    "abc123",
+                    Some("UNKNOWN99"),
+                )])
+            },
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: |_| Err(RouteLookupError::NotFound),
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "the fetch itself should still succeed even though the route lookup fails"
+        );
+        assert!(manager.top_routes().is_empty());
+    }
+
+    fn route_replace_outcome(call_number: usize) -> Result<Vec<NormalizedAircraft>, ProviderError> {
+        if call_number == 0 {
+            Ok(vec![sample_aircraft_with_optional_callsign(
+                "first",
+                Some("UAL111"),
+            )])
+        } else {
+            Ok(vec![sample_aircraft_with_optional_callsign(
+                "second",
+                Some("UAL222"),
+            )])
+        }
+    }
+
+    #[test]
+    fn top_routes_replaces_rather_than_accumulates_across_cycles() {
+        let manager = AircraftStateManager::new();
+        let provider = CallCountedProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            outcome_for_call: route_replace_outcome,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.top_routes().contains_key("first"),
+                Duration::from_secs(2)
+            ),
+            "first cycle should resolve a route for 'first'"
+        );
+        assert!(
+            wait_until(
+                || {
+                    let routes = manager.top_routes();
+                    routes.contains_key("second") && !routes.contains_key("first")
+                },
+                Duration::from_secs(2)
+            ),
+            "a later cycle's aircraft should replace, not accumulate alongside, an earlier cycle's"
+        );
+    }
+
+    #[test]
+    fn route_resolution_is_skipped_entirely_when_cache_is_none() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || {
+                Ok(vec![sample_aircraft_with_optional_callsign(
+                    "abc123",
+                    Some("UAL123"),
+                )])
+            },
+        };
+        manager.start_polling(
+            provider,
+            Option::<NoOpCache>::None,
+            Some(PanicsIfLookupCalled),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "the fetch itself should still succeed with no cache configured"
+        );
+        assert!(manager.top_routes().is_empty());
+    }
+
+    #[test]
+    fn route_resolution_is_skipped_entirely_when_route_lookup_is_none() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || {
+                Ok(vec![sample_aircraft_with_optional_callsign(
+                    "abc123",
+                    Some("UAL123"),
+                )])
+            },
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Option::<NoOpRouteLookup>::None,
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "the fetch itself should still succeed with no route_lookup configured"
+        );
+        assert!(manager.top_routes().is_empty());
     }
 }

@@ -136,7 +136,8 @@
       "Bash(rustc --edition 2024 -L target/debug/deps --extern flightscope=target/debug/libflightscope.rlib /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/check_save.rs -o /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/check_save)",
       "Bash(/tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/check_save /tmp/claude-1000/-home-maxinux-Development-Flightscope/5e31c96a-536a-459e-9459-fc225e7129e8/scratchpad/config-save-check/config.toml)",
       "Bash(bash -ic ' *)",
-      "Bash(echo \"---FMT EXIT: $?---\")"
+      "Bash(echo \"---FMT EXIT: $?---\")",
+      "Bash(git -C /home/maxinux/Development/Flightscope log --oneline -8)"
     ]
   }
 }

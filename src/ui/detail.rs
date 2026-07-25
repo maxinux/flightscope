@@ -15,8 +15,8 @@ use crate::domain;
 
 use super::confidence_badge;
 use super::direction_callout;
-use super::main_list::RankedAircraft;
 use super::theme;
+use crate::app::RankedAircraft;
 
 /// Renders the Aircraft Detail panel for `ranked` as a resizable side panel
 /// -- not a floating overlay/`Window` -- so the Main List's own `ScrollArea`
