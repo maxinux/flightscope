@@ -36,6 +36,11 @@ struct RawFlightRoute {
 #[derive(Debug, serde::Deserialize)]
 struct RawAirline {
     name: Option<String>,
+    /// `icao`/`iata` (Story 8.1) -- confirmed present in the real response
+    /// alongside `name` (see this story's Dev Notes for the exact JSON), used
+    /// to key `LogoLookup` artwork.
+    icao: Option<String>,
+    iata: Option<String>,
 }
 
 /// `icao_code`/`name` are kept `Option` here despite `adsbdb.com`'s docs
@@ -250,6 +255,15 @@ fn normalize(raw: RawFlightRoute) -> Result<Route, RouteLookupError> {
     let destination_name =
         non_empty(raw.destination.name).ok_or(RouteLookupError::MalformedResponse)?;
 
+    let (airline_name, airline_iata, airline_icao) = match raw.airline {
+        Some(airline) => (
+            non_empty(airline.name),
+            non_empty(airline.iata),
+            non_empty(airline.icao),
+        ),
+        None => (None, None, None),
+    };
+
     Ok(Route {
         origin_icao,
         origin_iata: non_empty(raw.origin.iata_code),
@@ -257,7 +271,9 @@ fn normalize(raw: RawFlightRoute) -> Result<Route, RouteLookupError> {
         destination_icao,
         destination_iata: non_empty(raw.destination.iata_code),
         destination_name,
-        airline_name: raw.airline.and_then(|airline| non_empty(airline.name)),
+        airline_name,
+        airline_iata,
+        airline_icao,
     })
 }
 
@@ -354,6 +370,33 @@ mod tests {
             "Chicago O'Hare International Airport"
         );
         assert_eq!(route.airline_name, Some("United Airlines".to_string()));
+        assert_eq!(route.airline_iata, Some("UA".to_string()));
+        assert_eq!(route.airline_icao, Some("UAL".to_string()));
+    }
+
+    #[test]
+    fn normalize_maps_an_airline_present_with_no_iata_or_icao_code() {
+        let raw = RawFlightRoute {
+            airline: Some(RawAirline {
+                name: Some("Some Airline".to_string()),
+                icao: None,
+                iata: None,
+            }),
+            origin: RawAirport {
+                icao_code: Some("PANC".to_string()),
+                iata_code: Some("ANC".to_string()),
+                name: Some("Ted Stevens Anchorage International Airport".to_string()),
+            },
+            destination: RawAirport {
+                icao_code: Some("KORD".to_string()),
+                iata_code: Some("ORD".to_string()),
+                name: Some("Chicago O'Hare International Airport".to_string()),
+            },
+        };
+        let route = normalize(raw).expect("route should still normalize");
+        assert_eq!(route.airline_name, Some("Some Airline".to_string()));
+        assert_eq!(route.airline_iata, None);
+        assert_eq!(route.airline_icao, None);
     }
 
     #[test]
@@ -373,6 +416,8 @@ mod tests {
         };
         let route = normalize(raw).expect("route with no airline should still normalize");
         assert_eq!(route.airline_name, None);
+        assert_eq!(route.airline_iata, None);
+        assert_eq!(route.airline_icao, None);
     }
 
     #[test]

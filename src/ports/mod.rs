@@ -167,7 +167,10 @@ pub trait Cache {
 /// lookup source always returns both together when a route is found at
 /// all; `iata_code` stays `Option` since not every airport carries one.
 /// `airline_name` is `Option` since a route can be found with no airline
-/// on record.
+/// on record. `airline_iata`/`airline_icao` (Story 8.1) are the airline's own
+/// codes, alongside its name, in the same source response -- used to key
+/// airline-logo artwork (`LogoLookup`), independent of `airline_name`'s own
+/// presence/absence.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Route {
     pub origin_icao: String,
@@ -177,6 +180,8 @@ pub struct Route {
     pub destination_iata: Option<String>,
     pub destination_name: String,
     pub airline_name: Option<String>,
+    pub airline_iata: Option<String>,
+    pub airline_icao: Option<String>,
 }
 
 /// `RouteLookup`'s own dedicated error type (AD-6 discipline, same
@@ -220,6 +225,57 @@ pub trait RouteLookup {
         &self,
         callsign: &str,
     ) -> impl std::future::Future<Output = Result<Route, RouteLookupError>>;
+}
+
+/// `LogoLookup`'s own dedicated error type (Story 8.1, AD-6 discipline, same
+/// precedent `RouteLookupError`/`AircraftMetadataLookupError` already set).
+///
+/// Review patch: `NotFound` is for a syntactically-invalid `airline_iata`
+/// (empty, non-alphanumeric) rejected *before* any network call -- the same
+/// cheap, no-network-call-needed precedent `RouteLookup::lookup_route`
+/// already establishes for an empty/non-alphanumeric callsign. It does
+/// *not* mean "this airline genuinely has no logo": unlike route/metadata
+/// lookups, the verified free logo source has no way to distinguish a real
+/// logo from a generic placeholder for an unrecognized-but-valid-shaped
+/// code (see `adapters/logos`' own doc comment) -- an unrecognized code
+/// still resolves successfully with placeholder bytes, it never reaches
+/// this variant.
+#[derive(Debug)]
+pub enum LogoLookupError {
+    /// The airline IATA code itself is malformed (empty or not
+    /// alphanumeric) -- rejected without ever making a network call.
+    NotFound,
+    /// The lookup service could not be reached, timed out, is not running,
+    /// or responded with a non-success HTTP status.
+    Unavailable,
+    /// The lookup service responded with a success status, but the response
+    /// body isn't valid image data.
+    MalformedResponse,
+}
+
+impl std::fmt::Display for LogoLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LogoLookupError::NotFound => write!(f, "not found"),
+            LogoLookupError::Unavailable => write!(f, "unavailable"),
+            LogoLookupError::MalformedResponse => write!(f, "malformed response"),
+        }
+    }
+}
+
+impl std::error::Error for LogoLookupError {}
+
+/// A source of airline logo image bytes, keyed by IATA code (Story 8.1).
+/// Returns raw, still-encoded (e.g. PNG) bytes -- decoding into a renderable
+/// texture is `ui/`'s job (via `egui_extras`), never this port's or its
+/// adapter's, per AD-1's dependency direction (`ui/` depends on `app/`,
+/// never the reverse; `app/`/`adapters/` never depend on `egui`).
+pub trait LogoLookup {
+    fn name(&self) -> &'static str;
+    fn lookup_logo(
+        &self,
+        airline_iata: &str,
+    ) -> impl std::future::Future<Output = Result<Vec<u8>, LogoLookupError>>;
 }
 
 /// `RouteCache`'s own dedicated error type (AD-6 discipline, same

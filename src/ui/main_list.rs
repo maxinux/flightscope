@@ -345,6 +345,13 @@ fn row_identity_line(
     format!("{airline} · {aircraft_type} · {route_text}")
 }
 
+/// Review patch: returns the Frame's own `egui::Response` (its `.rect` is
+/// the actually-painted background rect) purely so this is testable --
+/// without it, the "does the visible Frame actually stretch to full width"
+/// question can't be answered by anything except eyeballing a screenshot,
+/// which is exactly how the original placement of this story's fix shipped
+/// as a silent no-op. Callers that don't need it (the real render loop)
+/// simply don't bind the return value.
 fn render_row(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
@@ -353,7 +360,7 @@ fn render_row(
     units: Units,
     route: Option<&Route>,
     metadata: Option<&AircraftMetadata>,
-) {
+) -> egui::Response {
     let callsign_color = dimmed_ink_color(dimmed, palette);
     egui::Frame::new()
         .fill(palette.surface_raised)
@@ -363,6 +370,23 @@ fn render_row(
             theme::spacing::S3 as i8,
         ))
         .show(ui, |ui| {
+            // Review patch: the caller (`render`) already gives this
+            // function's *outer* `ui` a full-width `max_rect` (`row_rect`,
+            // derived fresh each frame from `ui.available_width()`) for the
+            // row's click-interaction region -- but `egui::Frame::begin`
+            // creates a genuinely separate `content_ui` via
+            // `ui.new_child(...)` with its own fresh `Placer`, and the
+            // Frame's painted background rect comes from
+            // `content_ui.min_rect()`, not anything set on the outer `ui`
+            // (confirmed against the real egui 0.34.3 source: `Frame::begin`
+            // in `containers/frame.rs`). The original placement of this
+            // `set_min_width` call (on the outer `ui`, before
+            // `Frame::new()`) was therefore a no-op for the Frame's visible
+            // width -- calling it here, on the `ui` this closure actually
+            // receives (`content_ui`), is what's required for the Frame to
+            // stretch to the already-available width instead of shrinking
+            // to content.
+            ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
                     ui.label(
@@ -415,7 +439,8 @@ fn render_row(
                     confidence_badge::render(ui, palette, prediction.confidence);
                 }
             });
-        });
+        })
+        .response
 }
 
 #[cfg(test)]
@@ -487,6 +512,8 @@ mod tests {
             destination_iata: Some("ORD".to_string()),
             destination_name: "Chicago O'Hare International Airport".to_string(),
             airline_name: Some("United Airlines".to_string()),
+            airline_iata: Some("UA".to_string()),
+            airline_icao: Some("UAL".to_string()),
         }
     }
 
@@ -676,6 +703,39 @@ mod tests {
         let result = with_confidence_forced_to_low(ranked.into_iter().next().unwrap());
 
         assert!(result.prediction.is_none());
+    }
+
+    /// Review patch: real regression test for the "the visible Frame no-op'd
+    /// instead of stretching to full width" bug the review caught. Puts
+    /// `render_row` inside a `ui.scope_builder(...max_rect(...))` scope of a
+    /// *known* width, mirroring exactly how the real `render()` call site
+    /// scopes each row via its own `row_rect`, then asserts the returned
+    /// `Response`'s `.rect` (the Frame's actually-painted background rect)
+    /// matches that width -- not just "renders without panicking," which
+    /// the original (broken) placement of the fix would have passed too.
+    #[test]
+    fn render_row_frame_stretches_to_the_full_width_of_its_scope() {
+        let palette = theme::Palette::for_theme(true);
+        let ranked = sample_ranked(sample_aircraft("abc123", 0.05, 0.0));
+        let scope_width = 400.0;
+        let scope_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(scope_width, 56.0));
+
+        let mut captured_width = None;
+        egui::__run_test_ui(|ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(scope_rect), |ui| {
+                let response =
+                    render_row(ui, &palette, &ranked, false, Units::Imperial, None, None);
+                captured_width = Some(response.rect.width());
+            });
+        });
+
+        let width = captured_width.expect("render_row should have run and returned a response");
+        assert!(
+            (width - scope_width).abs() < 1.0,
+            "the row's visible Frame should stretch to the full width of its scope \
+             ({scope_width}), but was {width}"
+        );
     }
 
     #[test]

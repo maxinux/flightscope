@@ -149,6 +149,10 @@ FR3 (route sub-field): Epic 6 - completes the origin/destination display FR3 alw
 FR19 (airline/airport metadata): Epic 6 - completes the airline/airport caching FR19 always specified but Story 3.3 could never deliver (same root cause as above)
 FR23 (new, epics.md-only -- not in the original prd.md): Epic 6 - FIDS-style top-5 flight board
 FR3 (registration/manufacturer/operator/owner sub-fields, completes): Epic 7 - completes the remaining identity fields FR3 always specified (registration, owner, manufacturer, operator) that no provider's live-position feed has ever carried, the same root cause Epic 6 already fixed for FR3's route sub-field
+FR13 (refines): Epic 8 - adds zoom and selective commercial-flight labeling to the Compass View
+FR5 (refines): Epic 8 - Detection Radius presets and custom entry become unit-aware (miles under Imperial, not always km)
+FR22 (fixes): Epic 8 - Settings' Refresh Interval field silently reverts a committed edit instead of persisting it
+FR24 (new, epics.md-only -- not in the original prd.md): Epic 8 - airline branding (logo where available) and a larger, denser layout on the FIDS board
 
 ## Epic List
 
@@ -179,6 +183,10 @@ Users can see a departures-board-style view of the top 5 nearby aircraft with th
 ### Epic 7: The Full Manifest
 Users get the rest of FR3's promised identity fields — registration, manufacturer, type, and registered owner/operator — for whichever aircraft they actually select, not just the current top 5; the Main List's own placeholder dashes get the same fix wherever that data is already being resolved; and the FIDS tab becomes a proper single-aircraft rotating board instead of a static 5-row list. Reuses Epic 6's `adsbdb.com` adapter and cache pattern for a sibling aircraft-metadata endpoint rather than introducing a second data source.
 **FRs covered:** FR3 (registration/manufacturer/operator/owner sub-fields, completes), FR23 (refines: single rotating display, not a static list)
+
+### Epic 8: Polish Pass
+A grab-bag of user-reported polish items that don't share a single theme the way Epics 1-7 each did, grouped into one epic purely for sprint-tracking convenience: the FIDS board gets a bigger, denser, airline-branded redesign closer to a real departures-board display; the Main List's row width stops visually shifting per-row; the Compass View gains zoom and selective commercial-flight callsign labels; Detection Radius becomes unit-aware (miles under Imperial) matching Settings' existing Altitude field precedent; and a real Settings bug (Refresh Interval silently reverting a committed edit) gets fixed. Each story stands alone and can ship independently — there is no shared architectural thread forcing them into one epic beyond scheduling.
+**FRs covered:** FR13 (refines), FR5 (refines), FR22 (fixes), FR24 (new)
 
 ## Epic 1: See What's Overhead
 
@@ -596,3 +604,127 @@ So that it reads like an actual departures board — one flight's full details a
 **Given** egui is an immediate-mode UI with no built-in timer/animation ticking
 **When** the FIDS tab is the active view
 **Then** the render call requests a repaint scheduled for the remaining time until the next rotation (`ctx.request_repaint_after`), so the display advances on its own without requiring user input to trigger a redraw — scoped to only while the FIDS tab is active, not a global always-on repaint timer for the whole app
+
+## Epic 8: Polish Pass
+
+A grab-bag of user-reported polish items grouped into one epic purely for sprint-tracking convenience — each story below stands alone and can ship independently.
+
+### Story 8.1: FIDS Board Visual Redesign with Airline Branding
+
+As a user,
+I want the FIDS board to look and feel like an actual departures-board display — bigger, denser, with the airline's own branding — instead of a plain text panel,
+So that the single-entry board Story 7.4 introduced actually reads as a "big board," not a slightly larger version of the old cramped row.
+
+**Acceptance Criteria:**
+
+**Given** `adsbdb.com`'s existing flight-route response (already consumed by `AdsbdbSource`/`RouteLookup`, Story 6.1) includes the airline's `icao`/`iata` codes alongside its `name` in the same `airline` object the app already parses
+**When** `RawAirline`/`ports::Route` are extended to also capture `airline_iata`/`airline_icao`
+**Then** the board has a stable per-airline code to key artwork off of, with no new upstream endpoint required for the code itself
+
+**Given** an airline code is available for the currently-displayed board entry
+**When** a free, unauthenticated logo image source is selected and verified live during this story's creation (a specific CDN/URL is not yet chosen or confirmed working — this story's own first task is to find and verify one, the same "verify live during story creation" discipline Epics 6/7 already established for their own data sources)
+**Then** the board renders that airline's logo image next to its identity text; when no logo is available for the airline (unknown code, lookup miss, or the fetch fails), the board falls back to text-only exactly as it renders today — a missing logo is never a blocking or broken state
+
+**Given** Story 7.4's rewrite already established the single-rotating-entry layout (callsign, type + manufacturer, distance + bearing, route) as this view's baseline
+**When** this story reworks that layout
+**Then** the board occupies more of the available panel space (materially larger than Story 7.4's own sizing, closer to filling the FIDS tab's central panel), with a denser information layout that fits the new logo alongside the existing fields — the existing fields are not removed, only re-laid-out and given more room
+
+**Given** logo images are fetched over the network and egui textures must be loaded/registered explicitly (unlike text, which needs no such step)
+**When** a logo is being fetched or fails to load
+**Then** the board never blocks or panics waiting on it — the existing text fields render immediately regardless of logo-fetch state, with the logo appearing once (and if) it successfully loads, matching this project's own established "resolve asynchronously, degrade gracefully" precedent for route/metadata resolution (Stories 6.2/7.2)
+
+**Given** fetched logo images benefit from the same "don't refetch on every cycle" reasoning already applied to route/metadata (Stories 6.1/7.1)
+**When** a logo has already been fetched for a given airline code
+**Then** it's cached (in-memory is sufficient — unlike route/metadata, a logo image is deterministic per airline code with no TTL-relevant staleness, so no SQLite persistence is required for this story's scope) rather than re-fetched every time that airline appears
+
+### Story 8.2: Consistent Main List Row Width
+
+As a user,
+I want every row in the Main List to be the same width, not shift depending on what's in it,
+So that the list looks like a stable table, not a jittery pile of differently-sized cards.
+
+**Acceptance Criteria:**
+
+**Given** `main_list.rs`'s `render_row`/`render_top_ranked_callout` currently wrap each row in an `egui::Frame` with no explicit width, so each row's rendered width is whatever its own content naturally requires (callsign length, identity-line text length, whether a confidence badge is present)
+**When** the Main List renders more than one row
+**Then** every row's frame renders at the same width — either the full available width of the list's containing panel, or the width of the single widest row this frame (naturally-narrower rows pad out to match), whichever this story's implementation determines is the better fit for the existing `components.settings-control`-adjacent row styling already established
+
+**Given** the list is inside a resizable window
+**When** the window is resized
+**Then** row width tracks the change (matching "constant to the width of the window" when that's the chosen basis) rather than staying pinned to whatever width was computed at an earlier size
+
+**Given** this is a display-only sizing fix
+**When** implemented
+**Then** no row's existing content, fields, click handling, or dimming behavior changes — only the frame's width computation
+
+### Story 8.3: Compass View Zoom and Selective Commercial Flight Labels
+
+As a user,
+I want to zoom the Compass View and see callsigns on some of the commercial aircraft around me, not have to guess which marker is which,
+So that the compass rose is actually useful for identifying a specific aircraft, not just its general direction.
+
+**Acceptance Criteria:**
+
+**Given** `compass.rs` currently maps every aircraft's marker position linearly from `distance_km` against the full configured `detection_radius_km` (no existing zoom/scale concept)
+**When** the user interacts with a new zoom control (scroll-to-zoom and/or +/- buttons — this story's own first task is picking the control, no existing DESIGN.md token specifies one)
+**Then** the effective distance-to-rose-radius mapping changes independently of `detection_radius_km` itself (zooming in shows a closer subset of the detection radius in more spatial detail; zooming back out returns to the full radius), with a sensible minimum/maximum zoom bound so markers can't be zoomed into an unreadable single point or back out past the full configured radius
+
+**Given** the rose currently renders every in-range aircraft as an unlabeled colored marker (Story 2.2)
+**When** an aircraft is a commercial flight (has a resolved callsign matching typical airline callsign shape, or a resolved `Route`/`AircraftMetadata` already available from Stories 6.2/7.2/7.3's existing resolution) and is among a bounded number of labeled markers per frame (a small cap, e.g. the same handful the FIDS board already surfaces — this story's own task to pick the exact number and selection rule)
+**Then** its callsign renders as a small label next to its marker
+
+**Given** labeling every single marker would recreate the exact clutter this story exists to avoid ("not so many it gets" — illegible)
+**When** more eligible commercial aircraft are in range than the label cap
+**Then** only the capped subset (e.g. by Visibility Score, the app's existing sole ranking metric) gets a label; the rest render as today's unlabeled markers, not an error or missing state
+
+**Given** zoom state is a presentation concern local to this one view
+**When** implemented
+**Then** it lives as ephemeral UI-local state in `FlightScopeApp` (the same AD-2 "expanded panels"/ephemeral-state exemption `current_view`/`fids_rotation_index` already use), not `app/`, and resets to the default (fully-zoomed-out) view when the user switches away from Compass and back — no persistence requirement stated or implied
+
+### Story 8.4: Unit-Aware Detection Radius
+
+As a user,
+I want Detection Radius presets and custom entry to show in miles when I'm using Imperial units, not always in kilometers,
+So that the radius control matches every other unit-aware field in Settings (Altitude, Distance, Speed) instead of being the one field that doesn't.
+
+**Acceptance Criteria:**
+
+**Given** `config::RADIUS_PRESETS_KM` is a single fixed `[5.0, 10.0, 25.0, 50.0, 100.0, 200.0]` km ladder always labeled `"{preset:.0} km"` regardless of `Units`, and FR5 itself only ever specified presets illustratively ("e.g. 5/10/25/50/100/200 km")
+**When** `Units::Imperial` is active
+**Then** the Settings radius-preset row shows a separate, mile-native preset ladder (this story's own task to pick round mile values, e.g. 2/5/10/20/50/100 mi per the reported request, rather than a direct unrounded km→mi conversion of the existing ladder) labeled in miles, each preset still committing the correct underlying `detection_radius_km` value (converted via the existing `domain::km_to_mi`/its inverse)
+
+**Given** `Units::Metric` is active
+**When** the same row renders
+**Then** it shows exactly today's existing km preset ladder and labels, unchanged
+
+**Given** the "Custom radius (km)" numeric row currently always displays/accepts kilometers regardless of `Units`, unlike the Altitude row (which already converts via `Units::Imperial => domain::ft_to_m(altitude_display)` / `Units::Metric => altitude_display`)
+**When** `Units::Imperial` is active
+**Then** the custom radius row's label and displayed/edited value switch to miles, converting to/from the underlying `detection_radius_km` storage value the same way Altitude already converts to/from meters — the same pattern, not a new one
+
+**Given** a user switches `Units` while a custom radius is already set
+**When** the switch happens
+**Then** the underlying `detection_radius_km` value is unchanged (no silent radius change from a units toggle) — only its displayed/edited representation switches, exactly as Altitude's existing unit-switch behavior already establishes
+
+### Story 8.5: Fix Settings Refresh Interval Silently Reverting
+
+As a user,
+I want a Refresh Interval value I type and commit to actually stick,
+So that Settings' one broken numeric field doesn't quietly discard my change the moment I click elsewhere.
+
+**Acceptance Criteria:**
+
+**Given** the reported symptom is a typed, in-range Refresh Interval value visually reverting to its prior value immediately after clicking away, with no error message shown
+**When** this story begins
+**Then** its first task is establishing a reliable interactive repro against the real running binary (not just the existing `#[ignore]`d/unit-test surface) — a prior investigation this session built a real synthetic multi-frame click/type/blur regression test (`egui::Context::run_ui` across hover/press/release/type/blur frames, the same technique `ui/mod.rs`'s existing `simulate_tab_click` already established) and found that the *identical* technique against the Altitude field (not reported broken) exhibits the same "does not commit on a synthetic click-elsewhere blur" behavior — meaning that specific synthetic-input technique cannot, by itself, distinguish a real refresh-interval-specific bug from a test-harness artifact, and interactive verification against the live binary is required before concluding what the actual defect is
+
+**Given** a real, reproducible defect is confirmed (interactively or via a corrected test technique)
+**When** it's fixed
+**Then** a regression test exists that would have failed before the fix and passes after — reusing/adapting the multi-frame synthetic-input approach above if it can be made to reliably distinguish working (Altitude/Radius) from broken (Refresh Interval) behavior, since both currently share the exact same `numeric_row` code path
+
+**Given** `validate_refresh_interval`'s enforced range (300-3600s for ADS-B Exchange, 600-3600s for OpenSky, both existing rate-limit-safety floors from Story 5.2) is stricter than Altitude's or Radius's own validation
+**When** investigating
+**Then** rule out (and disclose either way in this story's own Dev Notes/Completion Notes) whether the reported symptom is actually this range silently rejecting an out-of-range value the user didn't notice the small red error text for, as a distinct possibility from a true commit-path bug — these would call for different fixes (clearer inline range hinting vs. a wiring fix) and this story should not guess which without checking
+
+**Given** whichever the root cause turns out to be
+**When** fixed
+**Then** the fix does not regress Altitude's, Radius's, or any other `numeric_row`-based field's existing working commit behavior — full suite green, same as every other story in this project

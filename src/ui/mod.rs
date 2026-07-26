@@ -211,6 +211,19 @@ impl eframe::App for FlightScopeApp {
                 ui.heading("FlightScope");
                 ui.add_space(theme::spacing::S4);
                 if let Some(view) = view_switcher(ui, &top_panel_palette, self.current_view) {
+                    // Review patch (Story 7.4): reset the rotation clock on
+                    // entry into the FIDS tab, not just on the empty-ranked
+                    // and Pending/Failed paths inside `fids::render` itself --
+                    // `fids_last_rotation` only ever advances while FIDS is
+                    // the active view, so without this a user who opens FIDS
+                    // more than `FIDS_ROTATION_INTERVAL` after app start (or
+                    // after time spent on another view) would see the board
+                    // immediately skip past the first entry instead of
+                    // landing on it.
+                    if view == View::Fids && self.current_view != View::Fids {
+                        self.fids_rotation_index = 0;
+                        self.fids_last_rotation = std::time::Instant::now();
+                    }
                     self.current_view = view;
                 }
                 ui.add_space(theme::spacing::S4);
@@ -491,6 +504,14 @@ impl eframe::App for FlightScopeApp {
                     // already uses. Doesn't feed `clicked_hex` (Story 6.2:
                     // FIDS rows have no click/selection handling).
                     let ctx = ui.ctx().clone(); // cheap: Context is Arc-backed
+                    // Story 8.1: read fresh via its own separate lock, unlike
+                    // `top_routes`/`resolved_metadata` above -- `resolved_logos`
+                    // accumulates independently and isn't subject to the same
+                    // same-cycle-consistency concern that pairing solves (see
+                    // `app/mod.rs`'s own doc comment on `resolved_logos`), so
+                    // it doesn't need to be read as part of that paired-lock
+                    // block.
+                    let resolved_logos = self.manager.resolved_logos();
                     fids::render(
                         ui,
                         &ctx,
@@ -500,6 +521,7 @@ impl eframe::App for FlightScopeApp {
                         self.config.detection_radius_km,
                         &top_routes,
                         &resolved_metadata,
+                        &resolved_logos,
                         dimmed,
                         self.config.units,
                         &mut self.fids_rotation_index,

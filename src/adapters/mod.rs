@@ -5,5 +5,6 @@
 
 pub mod cache;
 pub mod location;
+pub mod logos;
 pub mod providers;
 pub mod route;

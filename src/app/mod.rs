@@ -15,7 +15,7 @@ use crate::config::PredictionMode;
 use crate::domain::{self, NormalizedAircraft, Prediction};
 use crate::ports::{
     AircraftMetadataCache, AircraftMetadataLookup, AircraftProvider, Cache, LocationError,
-    LocationSource, RouteCache, RouteLookup,
+    LocationSource, LogoLookup, RouteCache, RouteLookup,
 };
 
 /// How old a cached aircraft row can be and still be used as a
@@ -283,6 +283,17 @@ pub struct AircraftStateManager {
     /// aircraft if it's outside that set (Story 7.2, AC #1). Same
     /// replace-wholesale-each-cycle semantics as `top_routes`.
     resolved_metadata: Arc<Mutex<std::collections::HashMap<String, AircraftMetadata>>>,
+    /// Fetched airline logo image bytes (raw, still-encoded PNG), keyed by
+    /// airline IATA code -- not `icao_hex` (Story 8.1). A logo is a fact
+    /// about the *airline*, not any one aircraft, so many different
+    /// aircraft from the same airline share one cached entry here. Unlike
+    /// `top_routes`/`resolved_metadata`, this map *accumulates* across poll
+    /// cycles rather than being replaced wholesale each cycle -- an
+    /// airline's logo doesn't go stale or disappear the way a per-aircraft
+    /// route resolution scope does, so once fetched it stays cached for the
+    /// life of the process (in-memory only, no SQLite persistence, per this
+    /// story's own disclosed AC #5 scope boundary).
+    resolved_logos: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     /// The ICAO hex of the aircraft currently selected in `ui/`'s Detail
     /// pane, if any (Story 7.2) -- a deliberate, narrow exception to AD-2's
     /// usual "app/ publishes, ui/ reads" direction: this is a signal *from*
@@ -322,6 +333,7 @@ impl AircraftStateManager {
             })),
             top_routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             resolved_metadata: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            resolved_logos: Arc::new(Mutex::new(std::collections::HashMap::new())),
             selected_aircraft: Arc::new(Mutex::new(None)),
             settings_changed: Arc::new(tokio::sync::Notify::new()),
         }
@@ -393,6 +405,21 @@ impl AircraftStateManager {
         &self,
     ) -> Arc<Mutex<std::collections::HashMap<String, AircraftMetadata>>> {
         Arc::clone(&self.resolved_metadata)
+    }
+
+    /// Fetched airline logo bytes, keyed by airline IATA code (Story 8.1).
+    /// Same poison-recovery reasoning as `snapshot()`.
+    pub fn resolved_logos(&self) -> std::collections::HashMap<String, Vec<u8>> {
+        self.resolved_logos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A cheap `Arc::clone` of the internal `resolved_logos` value, same
+    /// reasoning as `snapshot_handle()`.
+    pub fn resolved_logos_handle(&self) -> Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> {
+        Arc::clone(&self.resolved_logos)
     }
 
     /// Sets (or clears) the ICAO hex of the currently-selected aircraft
@@ -550,16 +577,18 @@ impl AircraftStateManager {
     /// every tick afterward rather than closing over these initial values
     /// forever (which is what made no live reload possible before this
     /// story).
-    pub fn start_polling<P, C, L>(
+    pub fn start_polling<P, C, L, G>(
         &self,
         provider: P,
         cache: Option<C>,
         route_lookup: Option<L>,
+        logo_lookup: Option<G>,
         initial_params: LivePollParams,
     ) where
         P: AircraftProvider + Send + 'static,
         C: Cache + RouteCache + AircraftMetadataCache + Send + 'static,
         L: RouteLookup + AircraftMetadataLookup + Send + 'static,
+        G: LogoLookup + Send + 'static,
     {
         *self
             .live_poll_params
@@ -571,6 +600,7 @@ impl AircraftStateManager {
         let live_poll_params = Arc::clone(&self.live_poll_params);
         let top_routes = Arc::clone(&self.top_routes);
         let resolved_metadata = Arc::clone(&self.resolved_metadata);
+        let resolved_logos = Arc::clone(&self.resolved_logos);
         let selected_aircraft = Arc::clone(&self.selected_aircraft);
         let settings_changed = Arc::clone(&self.settings_changed);
         let initial_refresh_interval_s = initial_params.refresh_interval_s;
@@ -872,8 +902,77 @@ impl AircraftStateManager {
                                     let mut resolved_metadata_guard = resolved_metadata
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                                    *top_routes_guard = resolved_routes;
+                                    *top_routes_guard = resolved_routes.clone();
                                     *resolved_metadata_guard = resolved_metadata_map;
+                                }
+
+                                // Story 8.1: resolve airline logos for any
+                                // newly-seen airline IATA code among this
+                                // cycle's resolved routes. Deliberately a
+                                // separate step (not folded into the
+                                // route/metadata loop above, and committed
+                                // via its own lock, not the paired critical
+                                // section above) -- `resolved_logos` is keyed
+                                // by airline code (not `icao_hex`, many
+                                // aircraft share one airline's logo) and
+                                // *accumulates* across cycles rather than
+                                // being replaced wholesale each cycle, unlike
+                                // `top_routes`/`resolved_metadata`; the
+                                // same-cycle-consistency concern that pairing
+                                // solves doesn't apply to a monotonically-
+                                // growing cache. Gated on `logo_lookup` being
+                                // configured (same graceful-degradation
+                                // precedent as `cache`/`route_lookup`
+                                // themselves); a failed lookup for one
+                                // airline is logged and skipped, never
+                                // blocking route/metadata resolution for the
+                                // same cycle.
+                                if let Some(logo_lookup) = &logo_lookup {
+                                    let already_cached: std::collections::HashSet<String> =
+                                        resolved_logos
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .keys()
+                                            .cloned()
+                                            .collect();
+                                    let mut newly_fetched = std::collections::HashMap::new();
+                                    // Review patch: tracks every airline
+                                    // code *attempted* this cycle, not just
+                                    // the ones that succeeded -- without
+                                    // this, a code that fails on the first
+                                    // aircraft (e.g. a transient network
+                                    // error) would be retried once per
+                                    // *other* aircraft sharing that same
+                                    // airline later in this same loop,
+                                    // since `newly_fetched` alone only
+                                    // records successes.
+                                    let mut attempted_this_cycle = std::collections::HashSet::new();
+                                    for route in resolved_routes.values() {
+                                        let Some(iata) = &route.airline_iata else {
+                                            continue;
+                                        };
+                                        if already_cached.contains(iata)
+                                            || !attempted_this_cycle.insert(iata.clone())
+                                        {
+                                            continue;
+                                        }
+                                        match logo_lookup.lookup_logo(iata).await {
+                                            Ok(bytes) => {
+                                                newly_fetched.insert(iata.clone(), bytes);
+                                            }
+                                            Err(err) => {
+                                                log::debug!(
+                                                    "Logo lookup for airline {iata} did not resolve: {err}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if !newly_fetched.is_empty() {
+                                        resolved_logos
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .extend(newly_fetched);
+                                    }
                                 }
                             }
                         }
@@ -1318,8 +1417,8 @@ mod tests {
     }
 
     use crate::ports::{
-        AircraftMetadataCacheError, AircraftMetadataLookupError, CacheError, RouteCacheError,
-        RouteLookupError,
+        AircraftMetadataCacheError, AircraftMetadataLookupError, CacheError, LogoLookupError,
+        RouteCacheError, RouteLookupError,
     };
 
     /// A `RouteLookup` that always returns `NotFound` -- for tests that
@@ -1348,6 +1447,20 @@ mod tests {
             _icao_hex: &str,
         ) -> Result<AircraftMetadata, AircraftMetadataLookupError> {
             Err(AircraftMetadataLookupError::NotFound)
+        }
+    }
+
+    /// A `LogoLookup` that always fails to resolve -- for tests that aren't
+    /// about logo behavior and shouldn't need a real one (Story 8.1, same
+    /// "trivial always-fails double" precedent as `NoOpRouteLookup`).
+    struct NoOpLogoLookup;
+
+    impl LogoLookup for NoOpLogoLookup {
+        fn name(&self) -> &'static str {
+            "noop"
+        }
+        async fn lookup_logo(&self, _airline_iata: &str) -> Result<Vec<u8>, LogoLookupError> {
+            Err(LogoLookupError::Unavailable)
         }
     }
 
@@ -1637,6 +1750,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1659,6 +1773,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1692,6 +1807,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Estimated),
         );
 
@@ -1713,6 +1829,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1745,6 +1862,7 @@ mod tests {
             provider,
             Some(cache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1776,6 +1894,7 @@ mod tests {
             provider,
             Some(FailingCache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1799,6 +1918,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1825,6 +1945,7 @@ mod tests {
             provider,
             Some(cache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1855,6 +1976,7 @@ mod tests {
             provider,
             Some(cache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1883,6 +2005,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1910,6 +2033,7 @@ mod tests {
             provider,
             Some(FailingCache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1953,6 +2077,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1987,6 +2112,7 @@ mod tests {
             provider,
             Some(FailingCache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2023,6 +2149,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2061,6 +2188,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 1.0,
                 longitude: 2.0,
@@ -2109,6 +2237,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2151,6 +2280,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 0.0,
                 longitude: 0.0,
@@ -2204,6 +2334,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 1.0,
                 longitude: 2.0,
@@ -2248,6 +2379,8 @@ mod tests {
             destination_iata: Some("ORD".to_string()),
             destination_name: "Chicago O'Hare International Airport".to_string(),
             airline_name: Some("United Airlines".to_string()),
+            airline_iata: Some("UA".to_string()),
+            airline_icao: Some("UAL".to_string()),
         }
     }
 
@@ -2481,6 +2614,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2520,6 +2654,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2558,6 +2693,7 @@ mod tests {
             provider,
             Some(cache),
             Some(PanicsIfLookupCalled),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2605,6 +2741,7 @@ mod tests {
             provider,
             Some(cache),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2665,6 +2802,7 @@ mod tests {
             provider,
             Some(cache),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2718,6 +2856,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2762,6 +2901,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2781,6 +2921,272 @@ mod tests {
                 Duration::from_secs(2)
             ),
             "a later cycle's aircraft should replace, not accumulate alongside, an earlier cycle's"
+        );
+    }
+
+    /// Records every airline IATA code it's asked to look up, and always
+    /// succeeds with a fixed, non-empty byte payload -- content doesn't
+    /// matter for these tests, only that a lookup happened and what code it
+    /// was for.
+    struct FakeLogoLookup {
+        queried: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl LogoLookup for FakeLogoLookup {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn lookup_logo(&self, airline_iata: &str) -> Result<Vec<u8>, LogoLookupError> {
+            self.queried
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(airline_iata.to_string());
+            Ok(vec![0x89, 0x50, 0x4E, 0x47])
+        }
+    }
+
+    struct AlwaysFailsLogoLookup;
+
+    impl LogoLookup for AlwaysFailsLogoLookup {
+        fn name(&self) -> &'static str {
+            "always-fails"
+        }
+        async fn lookup_logo(&self, _airline_iata: &str) -> Result<Vec<u8>, LogoLookupError> {
+            Err(LogoLookupError::Unavailable)
+        }
+    }
+
+    fn sample_route_for_airline(iata: &str) -> Route {
+        let mut route = sample_route();
+        route.airline_iata = Some(iata.to_string());
+        route
+    }
+
+    /// Distinct airline per callsign -- `route_replace_outcome`'s own two
+    /// aircraft ("first"/`UAL111`, "second"/`UAL222`) each get a different
+    /// resolved airline code, so a test can tell the two cycles' logos
+    /// apart.
+    fn route_with_distinct_airline_per_callsign(callsign: &str) -> Result<Route, RouteLookupError> {
+        match callsign {
+            "UAL111" => Ok(sample_route_for_airline("UA")),
+            "UAL222" => Ok(sample_route_for_airline("DL")),
+            _ => Err(RouteLookupError::NotFound),
+        }
+    }
+
+    #[test]
+    fn resolved_logos_accumulates_rather_than_replaces_across_cycles() {
+        let manager = AircraftStateManager::new();
+        let provider = CallCountedProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            outcome_for_call: route_replace_outcome,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: route_with_distinct_airline_per_callsign,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
+        };
+        let logo_lookup = FakeLogoLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            Some(logo_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.resolved_logos().contains_key("UA"),
+                Duration::from_secs(2)
+            ),
+            "first cycle should resolve airline UA's logo"
+        );
+        assert!(
+            wait_until(
+                || {
+                    let logos = manager.resolved_logos();
+                    logos.contains_key("DL") && logos.contains_key("UA")
+                },
+                Duration::from_secs(2)
+            ),
+            "a later cycle's airline logo should accumulate alongside, not replace, an earlier cycle's -- \
+             unlike top_routes/resolved_metadata, which do replace wholesale each cycle"
+        );
+    }
+
+    fn same_aircraft_every_call(
+        _call_number: usize,
+    ) -> Result<Vec<NormalizedAircraft>, ProviderError> {
+        Ok(vec![sample_aircraft_with_optional_callsign(
+            "abc123",
+            Some("UAL111"),
+        )])
+    }
+
+    #[test]
+    fn an_already_cached_airline_logo_is_not_refetched_on_a_subsequent_cycle() {
+        let manager = AircraftStateManager::new();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CallCountedProvider {
+            calls: Arc::clone(&calls),
+            outcome_for_call: same_aircraft_every_call,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: |_| Ok(sample_route_for_airline("UA")),
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
+        };
+        let logo_queried = Arc::new(Mutex::new(Vec::new()));
+        let logo_lookup = FakeLogoLookup {
+            queried: Arc::clone(&logo_queried),
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            Some(logo_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.resolved_logos().contains_key("UA"),
+                Duration::from_secs(2)
+            ),
+            "first cycle should resolve airline UA's logo"
+        );
+        assert!(
+            wait_until(
+                || calls.load(AtomicOrdering::SeqCst) >= 2,
+                Duration::from_secs(2)
+            ),
+            "at least 2 fetch cycles should have occurred by now"
+        );
+        assert_eq!(
+            logo_queried
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len(),
+            1,
+            "an airline code already cached should not be looked up again on a later cycle"
+        );
+    }
+
+    #[test]
+    fn a_failed_logo_lookup_does_not_block_route_or_metadata_resolution_for_the_same_cycle() {
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: six_aircraft_result,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            Some(AlwaysFailsLogoLookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || !manager.top_routes().is_empty() && !manager.resolved_metadata().is_empty(),
+                Duration::from_secs(2)
+            ),
+            "route and metadata resolution should still succeed even though every logo lookup fails"
+        );
+        assert!(
+            manager.resolved_logos().is_empty(),
+            "a permanently-failing logo lookup should leave resolved_logos empty, not panic or partially populate it"
+        );
+    }
+
+    /// Always fails, and records how many times it was actually called --
+    /// review patch regression test for the same-cycle dedup fix below.
+    struct CallCountingAlwaysFailsLogoLookup {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl LogoLookup for CallCountingAlwaysFailsLogoLookup {
+        fn name(&self) -> &'static str {
+            "call-counting-always-fails"
+        }
+        async fn lookup_logo(&self, _airline_iata: &str) -> Result<Vec<u8>, LogoLookupError> {
+            self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+            Err(LogoLookupError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn a_failing_airline_code_shared_by_several_aircraft_is_only_attempted_once_per_cycle() {
+        // `six_aircraft_result`/`always_resolves_to_sample_route` resolve
+        // the same "UA" airline code for every one of the top `FIDS_TOP_N`
+        // (5) aircraft in this cycle's resolution set -- exactly the
+        // shared-failing-code scenario the same-cycle dedup fix addresses.
+        // Uses a several-second refresh interval (unlike most tests in this
+        // file, which deliberately use `test_params`'s fast 0.05s cadence to
+        // observe *multiple* cycles quickly) specifically so this test's
+        // observation window can't straddle a second real poll cycle --
+        // since the lookup always fails, `resolved_logos` never gets a
+        // successful entry, so *every* cycle would otherwise legitimately
+        // retry "UA" once, which would be indistinguishable from the bug
+        // this test exists to catch (multiple attempts *within* one cycle).
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: six_aircraft_result,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        let logo_calls = Arc::new(AtomicUsize::new(0));
+        let logo_lookup = CallCountingAlwaysFailsLogoLookup {
+            calls: Arc::clone(&logo_calls),
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            Some(logo_lookup),
+            LivePollParams {
+                latitude: 0.0,
+                longitude: 0.0,
+                observer_altitude_m: None,
+                radius_km: 50.0,
+                refresh_interval_s: 10.0,
+                prediction_mode: PredictionMode::Off,
+            },
+        );
+
+        assert!(
+            wait_until(
+                || logo_calls.load(AtomicOrdering::SeqCst) >= 1,
+                Duration::from_secs(2)
+            ),
+            "the logo lookup should have been attempted at least once"
+        );
+        // Give any (incorrect, pre-fix) extra same-cycle retries a moment to
+        // happen before asserting the count stays at exactly 1 -- the next
+        // real cycle is 10s away, well outside this window.
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            logo_calls.load(AtomicOrdering::SeqCst),
+            1,
+            "5 aircraft sharing one failing airline code in the same cycle should result in exactly \
+             one lookup attempt for that code, not one per aircraft"
         );
     }
 
@@ -2810,6 +3216,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2847,6 +3254,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 0.0,
                 longitude: 0.0,
@@ -2912,6 +3320,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2954,6 +3363,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2987,6 +3397,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3028,6 +3439,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3066,6 +3478,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Some(PanicsIfLookupCalled),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3095,6 +3508,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 

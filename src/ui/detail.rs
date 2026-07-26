@@ -565,6 +565,8 @@ mod tests {
             destination_iata: Some("ORD".to_string()),
             destination_name: "Chicago O'Hare International Airport".to_string(),
             airline_name: Some("United Airlines".to_string()),
+            airline_iata: Some("UA".to_string()),
+            airline_icao: Some("UAL".to_string()),
         }
     }
 

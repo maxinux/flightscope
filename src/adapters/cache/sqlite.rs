@@ -64,6 +64,8 @@ const CREATE_TABLE_SQL: &str = "
         destination_iata TEXT,
         destination_name TEXT NOT NULL,
         airline_name TEXT,
+        airline_iata TEXT,
+        airline_icao TEXT,
         cached_at TEXT NOT NULL
     );
     CREATE TABLE IF NOT EXISTS aircraft_metadata_cache (
@@ -100,7 +102,35 @@ impl SqliteCache {
     fn from_connection(conn: Connection) -> Result<Self, CacheError> {
         conn.execute_batch(CREATE_TABLE_SQL)
             .map_err(|e| CacheError::QueryFailed(e.to_string()))?;
+        Self::migrate_route_cache_airline_columns(&conn)?;
         Ok(Self { conn })
+    }
+
+    /// Review patch (Story 8.1): `route_cache` has shipped without
+    /// `airline_iata`/`airline_icao` since Story 6.1 -- `CREATE TABLE IF NOT
+    /// EXISTS` above is a no-op for any database that already has the
+    /// table, so an existing installation's `cache.db` would otherwise
+    /// never gain these two columns, and the next `upsert_route`/`get_route`
+    /// call would fail at the SQL layer with "no such column". SQLite has no
+    /// `ADD COLUMN IF NOT EXISTS`, so each `ALTER TABLE` is attempted and a
+    /// "duplicate column name" failure (the column already exists -- true
+    /// for any fresh database, since `CREATE_TABLE_SQL` above already
+    /// declares both) is treated as success, not an error; any other
+    /// failure still propagates.
+    fn migrate_route_cache_airline_columns(conn: &Connection) -> Result<(), CacheError> {
+        for column in ["airline_iata", "airline_icao"] {
+            let result = conn.execute(
+                &format!("ALTER TABLE route_cache ADD COLUMN {column} TEXT"),
+                [],
+            );
+            if let Err(err) = result {
+                let message = err.to_string();
+                if !message.contains("duplicate column name") {
+                    return Err(CacheError::QueryFailed(message));
+                }
+            }
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -220,8 +250,10 @@ fn row_to_route(row: &rusqlite::Row<'_>) -> rusqlite::Result<(Route, DateTime<Ut
         destination_iata: row.get(4)?,
         destination_name: row.get(5)?,
         airline_name: row.get(6)?,
+        airline_iata: row.get(7)?,
+        airline_icao: row.get(8)?,
     };
-    let cached_at: DateTime<Utc> = row.get(7)?;
+    let cached_at: DateTime<Utc> = row.get(9)?;
     Ok((route, cached_at))
 }
 
@@ -237,8 +269,8 @@ impl RouteCache for SqliteCache {
                 "INSERT OR REPLACE INTO route_cache (
                     callsign, origin_icao, origin_iata, origin_name,
                     destination_icao, destination_iata, destination_name,
-                    airline_name, cached_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    airline_name, airline_iata, airline_icao, cached_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     callsign,
                     route.origin_icao,
@@ -248,6 +280,8 @@ impl RouteCache for SqliteCache {
                     route.destination_iata,
                     route.destination_name,
                     route.airline_name,
+                    route.airline_iata,
+                    route.airline_icao,
                     Utc::now(),
                 ],
             )
@@ -261,7 +295,7 @@ impl RouteCache for SqliteCache {
             .query_row(
                 "SELECT origin_icao, origin_iata, origin_name,
                         destination_icao, destination_iata, destination_name,
-                        airline_name, cached_at
+                        airline_name, airline_iata, airline_icao, cached_at
                  FROM route_cache WHERE callsign = ?1",
                 params![callsign],
                 row_to_route,
@@ -500,6 +534,8 @@ mod tests {
             destination_iata: Some("ORD".to_string()),
             destination_name: "Chicago O'Hare International Airport".to_string(),
             airline_name: Some("United Airlines".to_string()),
+            airline_iata: Some("UA".to_string()),
+            airline_icao: Some("UAL".to_string()),
         }
     }
 
@@ -516,6 +552,50 @@ mod tests {
         cache.upsert_route("UAL123", &route).unwrap();
         let (fetched, _cached_at) = cache.get_route("UAL123").unwrap().unwrap();
         assert_eq!(fetched, route);
+    }
+
+    #[test]
+    fn migrate_route_cache_airline_columns_adds_missing_columns_to_a_pre_existing_table() {
+        let conn = Connection::open_in_memory().unwrap();
+        // Simulates a `route_cache` table created by a version of this app
+        // before Story 8.1 -- no `airline_iata`/`airline_icao` columns.
+        conn.execute_batch(
+            "CREATE TABLE route_cache (
+                callsign TEXT PRIMARY KEY,
+                origin_icao TEXT NOT NULL,
+                origin_iata TEXT,
+                origin_name TEXT NOT NULL,
+                destination_icao TEXT NOT NULL,
+                destination_iata TEXT,
+                destination_name TEXT NOT NULL,
+                airline_name TEXT,
+                cached_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+
+        SqliteCache::migrate_route_cache_airline_columns(&conn).expect(
+            "migration should succeed against a pre-existing table missing the new columns",
+        );
+
+        let cache = SqliteCache { conn };
+        let route = sample_route();
+        cache.upsert_route("UAL123", &route).unwrap();
+        let (fetched, _cached_at) = cache.get_route("UAL123").unwrap().unwrap();
+        assert_eq!(
+            fetched, route,
+            "the migrated table should accept and round-trip the new airline_iata/airline_icao columns"
+        );
+    }
+
+    #[test]
+    fn migrate_route_cache_airline_columns_is_a_no_op_on_an_already_migrated_table() {
+        let cache = SqliteCache::open_in_memory();
+        // `open_in_memory` already ran the migration once via `from_connection`
+        // -- running it again must not error just because both columns
+        // already exist.
+        SqliteCache::migrate_route_cache_airline_columns(&cache.conn)
+            .expect("re-running the migration against an already-migrated table should be a no-op");
     }
 
     #[test]

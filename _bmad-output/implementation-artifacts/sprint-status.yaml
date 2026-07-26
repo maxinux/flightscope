@@ -87,5 +87,13 @@ development_status:
   7-1-aircraft-metadata-lookup-adapter-local-metadata-cache: done
   7-2-selection-aware-resolution-and-detail-pane-wiring: done
   7-3-enrich-main-list-rows-with-resolved-data: done
-  7-4-fids-rotating-single-aircraft-board: in-progress
+  7-4-fids-rotating-single-aircraft-board: done
   epic-7-retrospective: optional
+
+  epic-8: in-progress
+  8-1-fids-board-visual-redesign-with-airline-branding: done
+  8-2-consistent-main-list-row-width: done
+  8-3-compass-view-zoom-and-selective-commercial-flight-labels: backlog
+  8-4-unit-aware-detection-radius: backlog
+  8-5-fix-settings-refresh-interval-silently-reverting: backlog
+  epic-8-retrospective: optional

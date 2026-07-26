@@ -7,6 +7,7 @@ use flightscope::adapters::cache::sqlite::{SqliteCache, default_cache_db_path};
 use flightscope::adapters::location::{
     geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
 };
+use flightscope::adapters::logos::avs_io::AvsIoSource;
 use flightscope::adapters::providers::adsb_exchange::AdsbExchangeSource;
 use flightscope::adapters::providers::opensky::OpenSkySource;
 use flightscope::adapters::route::adsbdb::AdsbdbSource;
@@ -76,6 +77,12 @@ fn main() -> eframe::Result {
         "FlightScope",
         native_options,
         Box::new(move |cc| {
+            // Registers the byte-decoding image loader `egui::Image::from_bytes`
+            // needs (Story 8.1) -- only the `image` feature is enabled (see
+            // Cargo.toml), never `http`: `app/` fetches airline logo bytes on
+            // its own polling cycle (AD-5 -- the render loop never `.await`s a
+            // network call directly), `ui/` only decodes bytes already fetched.
+            egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(flightscope::ui::FlightScopeApp::new(
                 cc,
                 aircraft_snapshot,
@@ -142,6 +149,7 @@ fn resolve_and_start_polling(
                         AdsbExchangeSource::new(),
                         cache,
                         Some(AdsbdbSource::new()),
+                        Some(AvsIoSource::new()),
                         params,
                     );
                 }
@@ -150,6 +158,7 @@ fn resolve_and_start_polling(
                         OpenSkySource::new(),
                         cache,
                         Some(AdsbdbSource::new()),
+                        Some(AvsIoSource::new()),
                         params,
                     );
                 }
