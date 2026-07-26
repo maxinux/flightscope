@@ -269,8 +269,11 @@ fn format_altitude(altitude_ft: f64, units: Units) -> String {
 
 /// Formats a distance in km per the Imperial/Metric units toggle -- distance
 /// is stored/computed internally in km throughout this codebase, so Metric
-/// uses it as-is and Imperial converts via `domain::km_to_mi`.
-fn format_distance(distance_km: f64, units: Units) -> String {
+/// uses it as-is and Imperial converts via `domain::km_to_mi`. `pub(super)`
+/// (review patch, Story 6.2) so `ui/fids.rs` can reuse it too, rather than a
+/// second duplicate of this same conversion -- same reasoning
+/// `dimmed_ink_color`'s own visibility widening already established.
+pub(super) fn format_distance(distance_km: f64, units: Units) -> String {
     match units {
         Units::Imperial => format!("{:.1} mi", domain::km_to_mi(distance_km)),
         Units::Metric => format!("{distance_km:.1} km"),

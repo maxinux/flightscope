@@ -4,7 +4,7 @@ baseline_commit: e81b93f7e2077984ca2b14e0f91ddce115fca1ed
 
 # Story 6.2: FIDS Top-5 Flight Board
 
-Status: review
+Status: done
 
 <!-- Note: Validation is optional. Run validate-create-story for quality check before dev-story. -->
 
@@ -139,3 +139,16 @@ None -- no debugging blockers encountered. One live-verification wrinkle: the fi
 - `src/ui/mod.rs` (modified)
 - `src/ui/fids.rs` (new)
 - `src/main.rs` (modified)
+
+### Review Findings
+
+- [x] [Review][Patch] Route-cache read failures are silently swallowed, no log [src/app/mod.rs:626] — now logs `log::warn!` on `cache.get_route` errors, matching the aircraft-cache fallback path's existing logging.
+- [x] [Review][Patch] `ui/fids.rs` duplicates `main_list::format_distance` instead of reusing it [src/ui/fids.rs:85] — widened `main_list::format_distance` to `pub(super)` and removed the duplicate.
+- [x] [Review][Patch] TTL freshness check can be fooled by a `cached_at` in the future (clock skew) [src/app/mod.rs:627] — added a `cached_at <= now` guard alongside the existing TTL comparison.
+- [x] [Review][Patch] Stale-but-real cached route discarded on a failed re-lookup instead of falling back to it [src/app/mod.rs:634] — the `Err` arm now falls back to the stale cached route (if any) instead of `None`.
+- [x] [Review][Patch] No test covers a mixed cache-hit/cache-miss cycle [src/app/mod.rs] — added `route_resolution_handles_a_mixed_cache_hit_and_cache_miss_cycle`.
+- [x] [Review][Defer] No negative-caching for permanently-unresolvable callsigns (repeated live lookup every cycle) [src/app/mod.rs:626] — deferred, requires a `RouteCache` port-level design change
+- [x] [Review][Defer] No config option to disable route lookups [src/main.rs] — deferred, no AC requires this
+- [x] [Review][Defer] `ranked_aircraft` recomputed redundantly across views [src/ui/main_list.rs, src/ui/compass.rs, src/ui/mod.rs, src/ui/fids.rs] — deferred, pre-existing accepted pattern
+- [x] [Review][Defer] `for_route_resolution` clones the entire in-range aircraft vector, not just the top 5 [src/app/mod.rs] — deferred, matches existing `to_cache` clone precedent
+- [x] [Review][Defer] Missing dedicated "clicking the FIDS tab switches the view" test [src/ui/mod.rs] — deferred, low priority

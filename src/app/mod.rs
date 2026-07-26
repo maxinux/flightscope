@@ -623,13 +623,35 @@ impl AircraftStateManager {
                                     let Some(callsign) = entry.aircraft.callsign.as_deref() else {
                                         continue;
                                     };
-                                    let cached = cache.get_route(callsign).ok().flatten();
+                                    // Review patch: a cache-read failure is
+                                    // now logged (matching the aircraft-cache
+                                    // fallback path's own `log::warn!` on an
+                                    // equivalent read failure) rather than
+                                    // silently treated as a cache miss.
+                                    let cached = match cache.get_route(callsign) {
+                                        Ok(cached) => cached,
+                                        Err(err) => {
+                                            log::warn!(
+                                                "Failed to read cached route for {callsign}: {err}"
+                                            );
+                                            None
+                                        }
+                                    };
+                                    let now = chrono::Utc::now();
+                                    // Review patch: `cached_at <= now` guards
+                                    // against a `cached_at` that ends up in
+                                    // the future (system clock stepped
+                                    // backward after the entry was written)
+                                    // -- without it, `now - cached_at` goes
+                                    // negative and is always `<
+                                    // ROUTE_CACHE_TTL_SECONDS`, treating the
+                                    // entry as permanently fresh.
                                     let fresh_enough =
                                         cached.as_ref().is_some_and(|(_, cached_at)| {
-                                            (chrono::Utc::now() - *cached_at).num_milliseconds()
-                                                as f64
-                                                / 1000.0
-                                                < ROUTE_CACHE_TTL_SECONDS
+                                            *cached_at <= now
+                                                && (now - *cached_at).num_milliseconds() as f64
+                                                    / 1000.0
+                                                    < ROUTE_CACHE_TTL_SECONDS
                                         });
                                     let route = if fresh_enough {
                                         cached.map(|(route, _)| route)
@@ -653,7 +675,16 @@ impl AircraftStateManager {
                                                 log::debug!(
                                                     "Route lookup for {callsign} did not resolve: {err}"
                                                 );
-                                                None
+                                                // Review patch: fall back to
+                                                // the stale cached route (if
+                                                // any) rather than discarding
+                                                // it outright -- same
+                                                // "degrade to stale data on
+                                                // failure" precedent the
+                                                // aircraft-cache fallback path
+                                                // already established via
+                                                // MAX_CACHE_FALLBACK_AGE_SECONDS.
+                                                cached.map(|(route, _)| route)
                                             }
                                         }
                                     };
@@ -2223,6 +2254,82 @@ mod tests {
             "an expired cache entry should trigger a fresh lookup and re-upsert"
         );
         assert!(queried.lock().unwrap().contains(&"UAL123".to_string()));
+    }
+
+    /// Tags the returned route with the queried callsign (in `origin_icao`)
+    /// so a test can verify which aircraft a resolved route actually
+    /// belongs to, not just that *a* route was resolved for *someone*.
+    fn route_tagged_with_callsign(callsign: &str) -> Result<Route, RouteLookupError> {
+        let mut route = sample_route();
+        route.origin_icao = callsign.to_string();
+        Ok(route)
+    }
+
+    #[test]
+    fn route_resolution_handles_a_mixed_cache_hit_and_cache_miss_cycle() {
+        // Review patch: exercises all three per-aircraft branches within a
+        // single cycle -- a fresh cache hit (no lookup), an expired cache
+        // entry (triggers a lookup), and a callsign with no cache entry at
+        // all (also triggers a lookup) -- rather than only ever testing one
+        // branch in isolation per test.
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: || {
+                Ok(vec![
+                    sample_aircraft_with_optional_callsign("fresh", Some("FRESH1")),
+                    sample_aircraft_with_optional_callsign("expired", Some("EXPIRED1")),
+                    sample_aircraft_with_optional_callsign("missing", Some("MISSING1")),
+                ])
+            },
+        };
+        let mut seeded = std::collections::HashMap::new();
+        seeded.insert("FRESH1".to_string(), (sample_route(), chrono::Utc::now()));
+        let expired_at =
+            chrono::Utc::now() - chrono::Duration::seconds(ROUTE_CACHE_TTL_SECONDS as i64 + 1);
+        seeded.insert("EXPIRED1".to_string(), (sample_route(), expired_at));
+        let cache = RouteAwareCache {
+            seeded: Mutex::new(seeded),
+            upserted_routes: Arc::new(Mutex::new(Vec::new())),
+        };
+        let queried = Arc::new(Mutex::new(Vec::new()));
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::clone(&queried),
+            result: route_tagged_with_callsign,
+        };
+        manager.start_polling(
+            provider,
+            Some(cache),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || {
+                    let routes = manager.top_routes();
+                    routes.contains_key("fresh")
+                        && routes.contains_key("expired")
+                        && routes.contains_key("missing")
+                },
+                Duration::from_secs(2)
+            ),
+            "all three aircraft should end up with a resolved route"
+        );
+
+        let queried = queried.lock().unwrap();
+        assert!(
+            !queried.contains(&"FRESH1".to_string()),
+            "the fresh cache hit should never trigger a live lookup"
+        );
+        assert!(
+            queried.contains(&"EXPIRED1".to_string()),
+            "the expired cache entry should trigger a live lookup"
+        );
+        assert!(
+            queried.contains(&"MISSING1".to_string()),
+            "the callsign with no cache entry should trigger a live lookup"
+        );
     }
 
     #[test]

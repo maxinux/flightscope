@@ -80,15 +80,6 @@ pub fn render(
     }
 }
 
-/// Formats a distance in km per the Imperial/Metric units toggle -- same
-/// conversion/direction reasoning as `main_list.rs`'s identical helper.
-fn format_distance(distance_km: f64, units: Units) -> String {
-    match units {
-        Units::Imperial => format!("{:.1} mi", domain::km_to_mi(distance_km)),
-        Units::Metric => format!("{distance_km:.1} km"),
-    }
-}
-
 fn render_row(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
@@ -124,7 +115,7 @@ fn render_row(
 
                 ui.add_space(theme::spacing::S4);
                 ui.label(
-                    egui::RichText::new(format_distance(entry.distance_km, units))
+                    egui::RichText::new(main_list::format_distance(entry.distance_km, units))
                         .font(theme::font_id_ui())
                         .color(palette.ink_secondary),
                 );
