@@ -11,12 +11,12 @@
 use eframe::egui;
 
 use crate::config::Units;
-use crate::domain;
+use crate::domain::{self, NormalizedAircraft};
 
 use super::confidence_badge;
 use super::direction_callout;
 use super::theme;
-use crate::app::RankedAircraft;
+use crate::app::{AircraftMetadata, RankedAircraft, Route};
 
 /// Renders the Aircraft Detail panel for `ranked` as a resizable side panel
 /// -- not a floating overlay/`Window` -- so the Main List's own `ScrollArea`
@@ -37,6 +37,8 @@ pub fn render(
     observer_altitude_m: Option<f64>,
     dimmed: bool,
     units: Units,
+    route: Option<&Route>,
+    metadata: Option<&AircraftMetadata>,
 ) -> bool {
     let palette = theme::Palette::for_theme(dark_mode);
     let mut close_clicked = false;
@@ -92,43 +94,49 @@ pub fn render(
             }
             ui.add_space(theme::spacing::S3);
 
-            // Owner/manufacturer/operator/origin/destination always render
-            // "—" for now (AC #3): none of ADS-B Exchange's live feed
-            // carries them, and "owner" specifically has no data source
-            // named anywhere in any planning document at all.
+            // Registration/Manufacturer/Type prefer the live feed's own
+            // field, falling back to Story 7.1's resolved `AircraftMetadata`
+            // only when the live feed didn't supply one (AC #2) -- never an
+            // override, since the live value is fresher whenever present.
             field_row(
                 ui,
                 &palette,
                 "Registration",
-                aircraft.registration.as_deref().unwrap_or("—"),
+                resolved_registration(aircraft, metadata),
                 data_color,
             );
-            field_row(ui, &palette, "Owner", "—", data_color);
             field_row(
                 ui,
                 &palette,
                 "Manufacturer",
-                aircraft.manufacturer.as_deref().unwrap_or("—"),
+                resolved_manufacturer(aircraft, metadata),
                 data_color,
             );
             field_row(
                 ui,
                 &palette,
                 "Type",
-                aircraft.aircraft_type.as_deref().unwrap_or("—"),
+                resolved_aircraft_type(aircraft, metadata),
                 data_color,
             );
+            // Owner and Operator are merged into a single row (AC #3) --
+            // `adsbdb.com`'s resolved metadata exposes only one "registered
+            // owner" concept, not two distinct ones, and there is no live-feed
+            // equivalent to prefer (Story 1.3: `aircraft.operator` is always
+            // `None`), so this is a straight replacement, not a fallback chain.
             field_row(
                 ui,
                 &palette,
-                "Operator",
-                aircraft.operator.as_deref().unwrap_or("—"),
+                "Operator / Owner",
+                resolved_operator_owner(metadata),
                 data_color,
             );
 
-            let route =
-                domain::format_route(aircraft.origin.as_deref(), aircraft.destination.as_deref());
-            field_row(ui, &palette, "Route", &route, data_color);
+            // Route reads the resolved `Route` (AC #4) -- `aircraft.origin`/
+            // `destination` are permanently `None` (Story 1.3), so that dead
+            // read is gone, not left in place alongside this fix.
+            let route_text = resolved_route_text(route);
+            field_row(ui, &palette, "Route", &route_text, data_color);
 
             field_row(
                 ui,
@@ -245,6 +253,97 @@ fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::Color32 {
     } else {
         palette.ink_primary
     }
+}
+
+/// Registration/Manufacturer/Type fallback logic (Story 7.2, AC #2),
+/// extracted as pure functions -- same "extract for testability" precedent
+/// `dimmed_ink_color` already established -- so the fallback-not-override
+/// rule has a direct unit test, rather than only a render-smoke-test
+/// covering it.
+fn resolved_registration<'a>(
+    aircraft: &'a NormalizedAircraft,
+    metadata: Option<&'a AircraftMetadata>,
+) -> &'a str {
+    // Review patch: an empty string (e.g. ADS-B Exchange's `r`/`t` fields
+    // pass through unfiltered, unlike `callsign`) is treated the same as
+    // missing -- otherwise a blank live-feed value would win the `.or_else`
+    // and render as a blank cell instead of falling back to the resolved
+    // metadata or showing "—".
+    aircraft
+        .registration
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| metadata.map(|m| m.registration.as_str()))
+        .unwrap_or("—")
+}
+
+/// `pub(super)` (Story 7.4) so `ui/fids.rs` can reuse this exact fallback
+/// logic for its board entry's "manufacturer where resolved" field instead
+/// of duplicating it -- the same "widen visibility for cross-module reuse"
+/// precedent `resolved_aircraft_type`/`resolved_route_text` already
+/// established.
+pub(super) fn resolved_manufacturer<'a>(
+    aircraft: &'a NormalizedAircraft,
+    metadata: Option<&'a AircraftMetadata>,
+) -> &'a str {
+    aircraft
+        .manufacturer
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| metadata.and_then(|m| m.manufacturer.as_deref()))
+        .unwrap_or("—")
+}
+
+/// `pub(super)` (Story 7.3) so `ui/main_list.rs` can reuse this exact
+/// fallback logic for its own identity-line "Type" portion instead of
+/// duplicating it -- the same "widen visibility for cross-module reuse"
+/// precedent `dimmed_ink_color`/`format_distance` already established in
+/// `main_list.rs` itself, applied here in the other direction.
+pub(super) fn resolved_aircraft_type<'a>(
+    aircraft: &'a NormalizedAircraft,
+    metadata: Option<&'a AircraftMetadata>,
+) -> &'a str {
+    aircraft
+        .aircraft_type
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| metadata.and_then(|m| m.icao_type.as_deref()))
+        .unwrap_or("—")
+}
+
+/// Owner/Operator merge (Story 7.2, AC #3) -- `adsbdb.com`'s resolved
+/// metadata exposes only one "registered owner" concept, not two distinct
+/// ones, and there is no live-feed equivalent to prefer (Story 1.3:
+/// `aircraft.operator` is always `None`), so this is a straight replacement,
+/// not a fallback chain.
+fn resolved_operator_owner(metadata: Option<&AircraftMetadata>) -> &str {
+    metadata
+        .and_then(|m| m.registered_owner.as_deref())
+        .unwrap_or("—")
+}
+
+/// Route field text (AC #4), extracted as a pure function for the same
+/// "extract for testability" reason as `resolved_registration`/etc. above --
+/// review patch: this logic used to be inlined directly in `render`, so its
+/// own regression test couldn't actually exercise `render`'s real behavior.
+/// `pub(super)` (Story 7.3) so `ui/main_list.rs` can reuse this exact
+/// function instead of a second, verbatim-duplicated copy -- the same
+/// "widen visibility for cross-module reuse" precedent `resolved_aircraft_type`
+/// already established one function above.
+pub(super) fn resolved_route_text(route: Option<&Route>) -> String {
+    // Review patch: an empty ICAO code (the type permits it; no adapter this
+    // codebase ships is known to produce one, but nothing enforces it at
+    // the type level) is treated the same as missing -- otherwise
+    // `format_route`'s `(Some, Some)` branch would render a blank half of
+    // the route (e.g. " → KORD") instead of its own "—" fallback.
+    domain::format_route(
+        route
+            .map(|r| r.origin_icao.as_str())
+            .filter(|s| !s.is_empty()),
+        route
+            .map(|r| r.destination_icao.as_str())
+            .filter(|s| !s.is_empty()),
+    )
 }
 
 fn field_row(
@@ -400,6 +499,8 @@ mod tests {
                 Some(0.0),
                 false,
                 Units::Imperial,
+                None,
+                None,
             );
         });
     }
@@ -418,6 +519,8 @@ mod tests {
                     Some(0.0),
                     false,
                     Units::Imperial,
+                    None,
+                    None,
                 );
             });
         }
@@ -436,6 +539,161 @@ mod tests {
                 Some(0.0),
                 true,
                 Units::Imperial,
+                None,
+                None,
+            );
+        });
+    }
+
+    fn sample_metadata() -> AircraftMetadata {
+        AircraftMetadata {
+            registration: "N67890".to_string(),
+            type_description: Some("A330 202".to_string()),
+            icao_type: Some("A332".to_string()),
+            manufacturer: Some("Airbus".to_string()),
+            registered_owner: Some("Sample Airlines".to_string()),
+            photo_url: None,
+        }
+    }
+
+    fn sample_route() -> Route {
+        Route {
+            origin_icao: "PANC".to_string(),
+            origin_iata: Some("ANC".to_string()),
+            origin_name: "Ted Stevens Anchorage International Airport".to_string(),
+            destination_icao: "KORD".to_string(),
+            destination_iata: Some("ORD".to_string()),
+            destination_name: "Chicago O'Hare International Airport".to_string(),
+            airline_name: Some("United Airlines".to_string()),
+        }
+    }
+
+    #[test]
+    fn registration_prefers_the_live_feed_value_over_resolved_metadata() {
+        let mut ranked = sample_ranked("abc123");
+        ranked.aircraft.registration = Some("N12345".to_string());
+        let metadata = sample_metadata();
+        assert_eq!(
+            resolved_registration(&ranked.aircraft, Some(&metadata)),
+            "N12345",
+            "the live feed's own value must win over the resolved metadata's, since it's fresher"
+        );
+    }
+
+    #[test]
+    fn registration_falls_back_to_resolved_metadata_when_the_live_feed_has_none() {
+        let mut ranked = sample_ranked("abc123");
+        ranked.aircraft.registration = None;
+        let metadata = sample_metadata();
+        assert_eq!(
+            resolved_registration(&ranked.aircraft, Some(&metadata)),
+            "N67890"
+        );
+    }
+
+    #[test]
+    fn registration_shows_a_dash_when_neither_the_live_feed_nor_metadata_have_it() {
+        let mut ranked = sample_ranked("abc123");
+        ranked.aircraft.registration = None;
+        assert_eq!(resolved_registration(&ranked.aircraft, None), "—");
+    }
+
+    #[test]
+    fn registration_treats_an_empty_live_feed_value_as_missing_and_falls_back_to_metadata() {
+        // ADS-B Exchange's `r`/`t` fields pass through unfiltered (unlike
+        // `callsign`), so an empty string is a real possibility, not just a
+        // theoretical one -- it must fall back the same way `None` does,
+        // not win the `.or_else` and render blank.
+        let mut ranked = sample_ranked("abc123");
+        ranked.aircraft.registration = Some(String::new());
+        let metadata = sample_metadata();
+        assert_eq!(
+            resolved_registration(&ranked.aircraft, Some(&metadata)),
+            "N67890"
+        );
+        assert_eq!(resolved_registration(&ranked.aircraft, None), "—");
+    }
+
+    #[test]
+    fn type_field_falls_back_to_icao_type_not_type_description() {
+        let mut ranked = sample_ranked("abc123");
+        ranked.aircraft.aircraft_type = None;
+        let metadata = sample_metadata();
+        let fallback = resolved_aircraft_type(&ranked.aircraft, Some(&metadata));
+        assert_eq!(fallback, "A332");
+        assert_ne!(fallback, metadata.type_description.as_deref().unwrap());
+    }
+
+    #[test]
+    fn type_field_prefers_the_live_feed_value_over_resolved_metadata() {
+        let mut ranked = sample_ranked("abc123");
+        ranked.aircraft.aircraft_type = Some("B738".to_string());
+        let metadata = sample_metadata();
+        assert_eq!(
+            resolved_aircraft_type(&ranked.aircraft, Some(&metadata)),
+            "B738"
+        );
+    }
+
+    #[test]
+    fn manufacturer_falls_back_to_resolved_metadata_when_the_live_feed_has_none() {
+        let ranked = sample_ranked("abc123"); // aircraft.manufacturer is always None
+        let metadata = sample_metadata();
+        assert_eq!(
+            resolved_manufacturer(&ranked.aircraft, Some(&metadata)),
+            "Airbus"
+        );
+        assert_eq!(resolved_manufacturer(&ranked.aircraft, None), "—");
+    }
+
+    #[test]
+    fn operator_owner_row_shows_the_resolved_registered_owner_or_a_dash() {
+        let metadata = sample_metadata();
+        assert_eq!(resolved_operator_owner(Some(&metadata)), "Sample Airlines");
+        assert_eq!(resolved_operator_owner(None), "—");
+    }
+
+    #[test]
+    fn route_field_uses_the_resolved_route_not_the_dead_aircraft_origin_destination_fields() {
+        // Calls the exact same `resolved_route_text` function `render` calls
+        // (review patch -- previously this test re-implemented the
+        // formatting inline via a direct `domain::format_route` call, which
+        // could keep passing even if `render` silently stopped using the
+        // `route` parameter and reverted to reading `aircraft.origin`/
+        // `destination` internally).
+        let route = sample_route();
+        let route_text = resolved_route_text(Some(&route));
+        assert_eq!(route_text, "PANC → KORD");
+        assert_ne!(route_text, "DEAD1 → DEAD2");
+    }
+
+    #[test]
+    fn route_field_shows_a_dash_when_no_route_has_resolved() {
+        assert_eq!(resolved_route_text(None), "—");
+    }
+
+    #[test]
+    fn render_does_not_panic_with_the_dead_origin_destination_fields_set_and_a_real_route() {
+        // Deliberately set even though no real provider ever populates
+        // these (Story 1.3) -- proves rendering with a resolved route
+        // alongside stale dead fields doesn't panic.
+        let mut ranked = sample_ranked("abc123");
+        ranked.aircraft.origin = Some("DEAD1".to_string());
+        ranked.aircraft.destination = Some("DEAD2".to_string());
+        let route = sample_route();
+
+        egui::__run_test_ui(|ui| {
+            let _ = render(
+                ui,
+                true,
+                &ranked,
+                0.0,
+                0.0,
+                Some(0.0),
+                false,
+                Units::Imperial,
+                Some(&route),
+                None,
             );
         });
     }

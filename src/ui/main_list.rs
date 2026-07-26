@@ -8,14 +8,19 @@
 //! (Geoclue's D-Bus I/O, ADS-B Exchange's live HTTP call) -- verified
 //! manually instead.
 
+use std::collections::HashMap;
+
 use eframe::egui;
 
 // Depends on `app/`'s public API, not `ports::Location` directly (AD-1).
-use crate::app::{self, AircraftWithPrediction, ObserverLocationState, RankedAircraft};
+use crate::app::{
+    self, AircraftMetadata, AircraftWithPrediction, ObserverLocationState, RankedAircraft, Route,
+};
 use crate::config::Units;
 use crate::domain;
 
 use super::confidence_badge;
+use super::detail::{resolved_aircraft_type, resolved_route_text};
 use super::direction_callout;
 use super::theme;
 
@@ -32,9 +37,18 @@ const RESORT_ANIMATION_SECONDS: f32 = 0.25;
 /// from "still loading" -- see `ObserverLocationState`'s own doc comment);
 /// `Resolved` with zero `ranked_aircraft` results is the Empty state (AC #5).
 ///
+/// `top_routes`/`resolved_metadata` (Story 7.3) are read-only, keyed by
+/// `icao_hex` -- **not** one entry per row in `ranked`. Despite the
+/// `top_routes` name, both maps cover a bounded resolution set `app/`'s poll
+/// cycle computes each cycle (the top `FIDS_TOP_N` aircraft by Visibility
+/// Score, plus the currently-selected aircraft if it's outside that set,
+/// Story 7.2's own widening) -- an aircraft further down the list with no
+/// entry in either map is expected, not a bug, and its identity line simply
+/// keeps showing "—" for whatever's unresolved (AC #3).
+///
 /// Returns the `icao_hex` of a row clicked *this frame* (Story 1.5's
 /// click-to-open-Detail trigger), or `None` on every other frame.
-#[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling)
+#[allow(clippy::too_many_arguments)] // each parameter is independently justified above (including `top_routes`/`resolved_metadata`, Story 7.3, documented above); a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling)
 pub fn render(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -45,6 +59,8 @@ pub fn render(
     selected_icao_hex: Option<&str>,
     dimmed: bool,
     units: Units,
+    top_routes: &HashMap<String, Route>,
+    resolved_metadata: &HashMap<String, AircraftMetadata>,
 ) -> Option<String> {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -77,7 +93,14 @@ pub fn render(
         .iter()
         .find(|entry| entry.aircraft.icao_hex == the_one_hex)
         .unwrap_or(&ranked[0]);
-    render_top_ranked_callout(ui, &palette, the_one, observer.altitude_m);
+    render_top_ranked_callout(
+        ui,
+        &palette,
+        the_one,
+        observer.altitude_m,
+        top_routes.get(&the_one.aircraft.icao_hex),
+        resolved_metadata.get(&the_one.aircraft.icao_hex),
+    );
     ui.add_space(theme::spacing::S3);
 
     let total_height = ranked.len() as f32 * ROW_HEIGHT;
@@ -120,8 +143,10 @@ pub fn render(
             clicked_hex = Some(entry.aircraft.icao_hex.clone());
         }
 
+        let route = top_routes.get(&entry.aircraft.icao_hex);
+        let metadata = resolved_metadata.get(&entry.aircraft.icao_hex);
         ui.scope_builder(egui::UiBuilder::new().max_rect(row_rect), |ui| {
-            render_row(ui, &palette, entry, dimmed, units);
+            render_row(ui, &palette, entry, dimmed, units, route, metadata);
         });
     }
 
@@ -171,20 +196,15 @@ fn render_top_ranked_callout(
     palette: &theme::Palette,
     top_ranked: &RankedAircraft,
     observer_altitude_m: Option<f64>,
+    route: Option<&Route>,
+    metadata: Option<&AircraftMetadata>,
 ) {
     let elevation = domain::elevation_deg(
         observer_altitude_m,
         top_ranked.aircraft.altitude_ft,
         top_ranked.distance_km,
     );
-    let airline = top_ranked.aircraft.airline.as_deref().unwrap_or("—");
-    let aircraft_type = top_ranked.aircraft.aircraft_type.as_deref().unwrap_or("—");
-    let route = domain::format_route(
-        top_ranked.aircraft.origin.as_deref(),
-        top_ranked.aircraft.destination.as_deref(),
-    );
-    let callsign = top_ranked.aircraft.callsign.as_deref().unwrap_or("—");
-    let identity_line = format!("{callsign} · {airline} · {aircraft_type} · {route}");
+    let identity_line = top_ranked_identity_line(top_ranked, route, metadata);
 
     direction_callout::render(
         ui,
@@ -280,12 +300,59 @@ pub(super) fn format_distance(distance_km: f64, units: Units) -> String {
     }
 }
 
+/// Airline text shared by both identity-line functions below (Story 7.3) --
+/// sourced from the resolved `Route`'s own `airline_name`, not
+/// `aircraft.airline` (a different, always-`None` field, Story 1.3's scope
+/// boundary). Review patch: filters an empty string the same way
+/// `resolved_aircraft_type` already does, rather than trusting every
+/// `RouteLookup` implementation to never produce one.
+fn resolved_airline(route: Option<&Route>) -> &str {
+    route
+        .and_then(|r| r.airline_name.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("—")
+}
+
+/// Identity line for `render_top_ranked_callout` (Story 7.3) -- extracted as
+/// a pure function for the same "extract for testability" reason
+/// `dimmed_ink_color`/`detail::resolved_registration` already established.
+/// Includes the callsign as its first segment, unlike `row_identity_line`
+/// below (this callout has no separate callsign label of its own the way
+/// each row does).
+fn top_ranked_identity_line(
+    top_ranked: &RankedAircraft,
+    route: Option<&Route>,
+    metadata: Option<&AircraftMetadata>,
+) -> String {
+    let callsign = top_ranked.aircraft.callsign.as_deref().unwrap_or("—");
+    let airline = resolved_airline(route);
+    let aircraft_type = resolved_aircraft_type(&top_ranked.aircraft, metadata);
+    let route_text = resolved_route_text(route);
+    format!("{callsign} · {airline} · {aircraft_type} · {route_text}")
+}
+
+/// Identity line for `render_row` (Story 7.3) -- no callsign segment, since
+/// each row already renders its callsign as its own separate label above
+/// this line.
+fn row_identity_line(
+    entry: &RankedAircraft,
+    route: Option<&Route>,
+    metadata: Option<&AircraftMetadata>,
+) -> String {
+    let airline = resolved_airline(route);
+    let aircraft_type = resolved_aircraft_type(&entry.aircraft, metadata);
+    let route_text = resolved_route_text(route);
+    format!("{airline} · {aircraft_type} · {route_text}")
+}
+
 fn render_row(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     entry: &RankedAircraft,
     dimmed: bool,
     units: Units,
+    route: Option<&Route>,
+    metadata: Option<&AircraftMetadata>,
 ) {
     let callsign_color = dimmed_ink_color(dimmed, palette);
     egui::Frame::new()
@@ -304,16 +371,9 @@ fn render_row(
                             .color(callsign_color),
                     );
 
-                    // Airline/route are always "—" for now -- Story 1.3's
-                    // scope boundary, not a display bug (AC #7).
-                    let airline = entry.aircraft.airline.as_deref().unwrap_or("—");
-                    let aircraft_type = entry.aircraft.aircraft_type.as_deref().unwrap_or("—");
-                    let route = domain::format_route(
-                        entry.aircraft.origin.as_deref(),
-                        entry.aircraft.destination.as_deref(),
-                    );
+                    let identity_line = row_identity_line(entry, route, metadata);
                     ui.label(
-                        egui::RichText::new(format!("{airline} · {aircraft_type} · {route}"))
+                        egui::RichText::new(identity_line)
                             .font(theme::font_id_ui())
                             .color(palette.ink_secondary),
                     );
@@ -406,6 +466,117 @@ mod tests {
             aircraft,
             prediction: Some(prediction),
         }
+    }
+
+    fn sample_ranked(aircraft: NormalizedAircraft) -> RankedAircraft {
+        RankedAircraft {
+            aircraft,
+            distance_km: 5.5,
+            bearing_deg: 90.0,
+            visibility_score: 0.5,
+            prediction: None,
+        }
+    }
+
+    fn sample_route() -> Route {
+        Route {
+            origin_icao: "PANC".to_string(),
+            origin_iata: Some("ANC".to_string()),
+            origin_name: "Ted Stevens Anchorage International Airport".to_string(),
+            destination_icao: "KORD".to_string(),
+            destination_iata: Some("ORD".to_string()),
+            destination_name: "Chicago O'Hare International Airport".to_string(),
+            airline_name: Some("United Airlines".to_string()),
+        }
+    }
+
+    fn sample_metadata() -> AircraftMetadata {
+        AircraftMetadata {
+            registration: "N12345".to_string(),
+            type_description: Some("A330 202".to_string()),
+            icao_type: Some("A332".to_string()),
+            manufacturer: Some("Airbus".to_string()),
+            registered_owner: Some("Sample Airlines".to_string()),
+            photo_url: None,
+        }
+    }
+
+    #[test]
+    fn top_ranked_identity_line_shows_resolved_airline_type_and_route_when_present() {
+        let ranked = sample_ranked(NormalizedAircraft {
+            callsign: Some("UAL123".to_string()),
+            aircraft_type: Some("B738".to_string()),
+            ..sample_aircraft("abc123", 0.05, 0.0)
+        });
+        let route = sample_route();
+        let metadata = sample_metadata();
+        assert_eq!(
+            top_ranked_identity_line(&ranked, Some(&route), Some(&metadata)),
+            "UAL123 · United Airlines · B738 · PANC → KORD"
+        );
+    }
+
+    #[test]
+    fn top_ranked_identity_line_shows_dashes_when_nothing_resolved() {
+        let ranked = sample_ranked(sample_aircraft("abc123", 0.05, 0.0));
+        assert_eq!(
+            top_ranked_identity_line(&ranked, None, None),
+            "— · — · — · —"
+        );
+    }
+
+    #[test]
+    fn row_identity_line_shows_resolved_airline_and_route_when_present() {
+        let ranked = sample_ranked(NormalizedAircraft {
+            aircraft_type: Some("B738".to_string()),
+            ..sample_aircraft("abc123", 0.05, 0.0)
+        });
+        let route = sample_route();
+        assert_eq!(
+            row_identity_line(&ranked, Some(&route), None),
+            "United Airlines · B738 · PANC → KORD"
+        );
+    }
+
+    #[test]
+    fn row_identity_line_shows_a_dash_for_airline_when_the_resolved_route_has_no_airline() {
+        // A real, reachable partial-resolution combination: adsbdb resolves
+        // a route without a registered airline on record (Story 6.1 AC #2's
+        // own precedent -- a route can be found with no airline at all).
+        let ranked = sample_ranked(NormalizedAircraft {
+            aircraft_type: Some("B738".to_string()),
+            ..sample_aircraft("abc123", 0.05, 0.0)
+        });
+        let route = Route {
+            airline_name: None,
+            ..sample_route()
+        };
+        assert_eq!(
+            row_identity_line(&ranked, Some(&route), None),
+            "— · B738 · PANC → KORD"
+        );
+    }
+
+    #[test]
+    fn row_identity_line_falls_back_to_metadata_icao_type_when_live_feed_type_is_missing() {
+        // OpenSky never supplies `aircraft_type` -- the row must fall back
+        // to the resolved metadata's ICAO type designator (AC #2), the same
+        // fallback-not-override precedent Story 7.2 established for the
+        // Detail pane.
+        let ranked = sample_ranked(sample_aircraft("abc123", 0.05, 0.0)); // aircraft_type: None
+        let metadata = sample_metadata();
+        assert_eq!(
+            row_identity_line(&ranked, None, Some(&metadata)),
+            "— · A332 · —"
+        );
+    }
+
+    #[test]
+    fn row_identity_line_shows_dashes_when_nothing_resolved() {
+        // AC #3: an aircraft further down the list with no resolved data
+        // keeps showing "—" for every unresolved portion, exactly as today.
+        let ranked = sample_ranked(sample_aircraft("abc123", 0.05, 0.0));
+        assert_eq!(row_identity_line(&ranked, None, None), "— · — · —");
     }
 
     #[test]
@@ -552,6 +723,8 @@ mod tests {
                         None,
                         false,
                         Units::Imperial,
+                        &HashMap::new(),
+                        &HashMap::new(),
                     );
                 });
             }
@@ -581,6 +754,8 @@ mod tests {
                 None,
                 true,
                 Units::Imperial,
+                &HashMap::new(),
+                &HashMap::new(),
             );
         });
     }
@@ -616,6 +791,8 @@ mod tests {
                 None,
                 false,
                 Units::Imperial,
+                &HashMap::new(),
+                &HashMap::new(),
             );
         });
 
@@ -640,6 +817,8 @@ mod tests {
                 None,
                 false,
                 Units::Imperial,
+                &HashMap::new(),
+                &HashMap::new(),
             );
         });
 
@@ -665,6 +844,8 @@ mod tests {
                 None,
                 false,
                 Units::Imperial,
+                &HashMap::new(),
+                &HashMap::new(),
             );
         });
         clicked_hex

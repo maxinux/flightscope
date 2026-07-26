@@ -28,8 +28,8 @@ use eframe::egui;
 // 3.1) for the same reason `ObserverLocationState` already is -- it's the
 // published-snapshot shape, not a domain/ports type.
 use crate::app::{
-    self, AircraftStateManager, AircraftWithPrediction, DataSourceStatus, LivePollParams, Location,
-    ObserverLocationState, RankedAircraft, Route,
+    self, AircraftMetadata, AircraftStateManager, AircraftWithPrediction, DataSourceStatus,
+    LivePollParams, Location, ObserverLocationState, RankedAircraft, Route,
 };
 use crate::config::Config;
 
@@ -93,6 +93,10 @@ pub struct FlightScopeApp {
     /// `data_source_status` already are, even though only the FIDS view
     /// actually consumes it.
     top_routes: Arc<Mutex<HashMap<String, Route>>>,
+    /// Resolved aircraft metadata for the same resolution set `top_routes`
+    /// covers (Story 7.2) -- read the same "shared state, unconditionally at
+    /// the top of the frame" way `top_routes` already is.
+    resolved_metadata: Arc<Mutex<HashMap<String, AircraftMetadata>>>,
     /// Whether the Settings panel is open. Ephemeral UI-local state (AD-2's
     /// "expanded panels" exemption, same as `selected_icao_hex`) -- toggled
     /// by the persistent header entry point (EXPERIENCE.md IA), not a
@@ -119,6 +123,15 @@ pub struct FlightScopeApp {
     /// Which central-panel surface is active. Ephemeral UI-local state, same
     /// AD-2 exemption as `selected_icao_hex` above.
     current_view: View,
+    /// Index into the FIDS view's current top-N-ranked list of the entry
+    /// currently displayed (Story 7.4) -- ephemeral UI-local presentation
+    /// state, same AD-2 exemption as `current_view`; deliberately not
+    /// `app/`-owned, since `app/` has no notion of "which board entry is on
+    /// screen right now."
+    fids_rotation_index: usize,
+    /// When `fids_rotation_index` last advanced (Story 7.4) -- paired with
+    /// `fids_rotation_index` above, same ephemeral UI-local exemption.
+    fids_last_rotation: std::time::Instant,
 }
 
 impl Default for FlightScopeApp {
@@ -131,10 +144,13 @@ impl Default for FlightScopeApp {
             observer_location: Arc::new(Mutex::new(ObserverLocationState::Pending)),
             data_source_status: Arc::new(Mutex::new(DataSourceStatus::Offline)),
             top_routes: Arc::new(Mutex::new(HashMap::new())),
+            resolved_metadata: Arc::new(Mutex::new(HashMap::new())),
             settings_open: false,
             selected_icao_hex: None,
             last_known_selected: None,
             current_view: View::MainList,
+            fids_rotation_index: 0,
+            fids_last_rotation: std::time::Instant::now(),
         }
     }
 }
@@ -147,6 +163,7 @@ impl FlightScopeApp {
         observer_location: Arc<Mutex<ObserverLocationState>>,
         data_source_status: Arc<Mutex<DataSourceStatus>>,
         top_routes: Arc<Mutex<HashMap<String, Route>>>,
+        resolved_metadata: Arc<Mutex<HashMap<String, AircraftMetadata>>>,
         manager: Arc<AircraftStateManager>,
         config: Config,
         config_path: std::path::PathBuf,
@@ -160,11 +177,24 @@ impl FlightScopeApp {
             observer_location,
             data_source_status,
             top_routes,
+            resolved_metadata,
             settings_open: false,
             selected_icao_hex: None,
             last_known_selected: None,
             current_view: View::MainList,
+            fids_rotation_index: 0,
+            fids_last_rotation: std::time::Instant::now(),
         }
+    }
+
+    /// The single source of truth for changing selection (Story 7.2) --
+    /// keeps `ui/`'s own `selected_icao_hex` and `app/`'s resolution-scope
+    /// signal (`AircraftStateManager::set_selected_aircraft`) from ever
+    /// drifting apart. All selection changes go through this, never a bare
+    /// `self.selected_icao_hex = ...` assignment.
+    fn set_selection(&mut self, hex: Option<String>) {
+        self.selected_icao_hex = hex.clone();
+        self.manager.set_selected_aircraft(hex);
     }
 }
 
@@ -208,7 +238,7 @@ impl eframe::App for FlightScopeApp {
         // *previous* cycle's status, or vice versa, exactly the kind of
         // "banner disagrees with data" mismatch this story exists to
         // prevent.
-        let (snapshot, data_source_status, top_routes) = {
+        let (snapshot, data_source_status, top_routes, resolved_metadata) = {
             let snapshot_guard = self
                 .aircraft_snapshot
                 .lock()
@@ -221,10 +251,15 @@ impl eframe::App for FlightScopeApp {
                 .top_routes
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let resolved_metadata_guard = self
+                .resolved_metadata
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             (
                 snapshot_guard.clone(),
                 *status_guard,
                 top_routes_guard.clone(),
+                resolved_metadata_guard.clone(),
             )
         };
         // Story 3.5 AC #1/#2: Main List, Compass View, and Aircraft Detail
@@ -381,9 +416,11 @@ impl eframe::App for FlightScopeApp {
                         eta_observer.altitude_m,
                         detail_dimmed,
                         self.config.units,
+                        top_routes.get(&selected_hex),
+                        resolved_metadata.get(&selected_hex),
                     );
                     if close_clicked {
-                        self.selected_icao_hex = None;
+                        self.set_selection(None);
                         self.last_known_selected = None;
                     }
                 }
@@ -395,7 +432,7 @@ impl eframe::App for FlightScopeApp {
                     // became unresolved -- that specific edge case is
                     // unchanged from Story 1.5's original auto-close (AC #3
                     // scope boundary).
-                    self.selected_icao_hex = None;
+                    self.set_selection(None);
                     self.last_known_selected = None;
                 }
             }
@@ -422,6 +459,8 @@ impl eframe::App for FlightScopeApp {
                             self.selected_icao_hex.as_deref(),
                             dimmed,
                             self.config.units,
+                            &top_routes,
+                            &resolved_metadata,
                         );
                     });
                     clicked_hex
@@ -447,26 +486,31 @@ impl eframe::App for FlightScopeApp {
                     ui.label(egui::RichText::new("FIDS").font(theme::font_id_heading()));
                     ui.add_space(theme::spacing::S2);
 
-                    // No `ScrollArea` -- at most `app::FIDS_TOP_N` rows,
-                    // same fixed-region reasoning `View::Compass` already
-                    // uses. Doesn't feed `clicked_hex` (Story 6.2: FIDS rows
-                    // have no click/selection handling).
+                    // No `ScrollArea` -- exactly one rotating board entry
+                    // (Story 7.4), same fixed-region reasoning `View::Compass`
+                    // already uses. Doesn't feed `clicked_hex` (Story 6.2:
+                    // FIDS rows have no click/selection handling).
+                    let ctx = ui.ctx().clone(); // cheap: Context is Arc-backed
                     fids::render(
                         ui,
+                        &ctx,
                         self.config.dark_mode,
                         &snapshot,
                         &observer_location,
                         self.config.detection_radius_km,
                         &top_routes,
+                        &resolved_metadata,
                         dimmed,
                         self.config.units,
+                        &mut self.fids_rotation_index,
+                        &mut self.fids_last_rotation,
                     );
                     None
                 }
             };
 
             if let Some(hex) = clicked_hex {
-                self.selected_icao_hex = Some(hex);
+                self.set_selection(Some(hex));
             }
         });
     }
@@ -595,6 +639,28 @@ mod tests {
             ..FlightScopeApp::default()
         };
         assert!(!app.config.dark_mode);
+    }
+
+    #[test]
+    fn set_selection_updates_both_ui_local_state_and_the_shared_manager_signal() {
+        // Story 7.2: `set_selection` is the single source of truth for
+        // selection changes -- unlike the full `ui()` render loop (which
+        // needs a real `eframe::CreationContext`, not constructible in
+        // tests), this method itself needs no render context at all, so it
+        // can be exercised directly against a `Default`-constructed app.
+        let mut app = FlightScopeApp::default();
+        let manager = Arc::clone(&app.manager);
+
+        app.set_selection(Some("abc123".to_string()));
+        assert_eq!(app.selected_icao_hex, Some("abc123".to_string()));
+        assert_eq!(
+            *manager.selected_aircraft_handle().lock().unwrap(),
+            Some("abc123".to_string())
+        );
+
+        app.set_selection(None);
+        assert_eq!(app.selected_icao_hex, None);
+        assert_eq!(*manager.selected_aircraft_handle().lock().unwrap(), None);
     }
 
     #[test]

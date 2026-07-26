@@ -37,6 +37,7 @@ fn main() -> eframe::Result {
     let aircraft_snapshot = manager.snapshot_handle();
     let data_source_status = manager.data_source_status_handle();
     let top_routes = manager.top_routes_handle();
+    let resolved_metadata = manager.resolved_metadata_handle();
     // `manager` now owns `observer_location` (Story 4.1 -- `app/` needs to
     // be its sole writer once Settings-driven changes can update it too),
     // rather than `main.rs` creating and separately threading its own copy.
@@ -81,6 +82,7 @@ fn main() -> eframe::Result {
                 observer_location,
                 data_source_status,
                 top_routes,
+                resolved_metadata,
                 manager,
                 config,
                 config_path,

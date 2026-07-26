@@ -261,3 +261,115 @@ pub trait RouteCache {
         callsign: &str,
     ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError>;
 }
+
+/// Resolved aircraft identity metadata, looked up by ICAO hex/mode-S (Epic
+/// 7, Story 7.1) -- fills the registration/manufacturer/type/owner gap every
+/// `AircraftProvider` has left `None` (OpenSky never supplies any of these;
+/// ADS-B Exchange supplies `registration`/`aircraft_type` only, never
+/// `manufacturer`/`operator`). `registration` is required (not `Option`)
+/// since every live-verified success response included it -- it's the field
+/// this registry is fundamentally keyed by. The rest stay `Option` as a
+/// disclosed, conservative choice: no live example showed one missing on a
+/// record that did have a registration, but nothing in the docs guarantees
+/// they're always present together (the same precedent `Route.origin_iata`
+/// already set for an unverified-but-plausible gap). `registered_owner`
+/// covers both the "owner" and "operator" concepts -- the lookup source
+/// exposes only this one field for that idea, not two distinct ones.
+/// `photo_url` is captured because it's free data on the same response, but
+/// rendering an actual image is a distinct, out-of-scope effort.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AircraftMetadata {
+    pub registration: String,
+    pub type_description: Option<String>,
+    pub icao_type: Option<String>,
+    pub manufacturer: Option<String>,
+    pub registered_owner: Option<String>,
+    pub photo_url: Option<String>,
+}
+
+/// `AircraftMetadataLookup`'s own dedicated error type (AD-6 discipline,
+/// same precedent `RouteLookupError` already set) -- never conflated with
+/// another port's error. `NotFound` is distinct from `Unavailable`: plenty
+/// of real-world aircraft (foreign military, unregistered, or simply not in
+/// this free registry) genuinely have no record, an expected outcome, not a
+/// failure of the lookup service itself.
+#[derive(Debug)]
+pub enum AircraftMetadataLookupError {
+    /// The ICAO hex has no metadata on record -- not a failure, a common,
+    /// expected outcome the caller must handle gracefully.
+    NotFound,
+    /// The lookup service could not be reached, timed out, or is not
+    /// running.
+    Unavailable,
+    /// The lookup service responded, but the response couldn't be parsed
+    /// into the expected shape.
+    MalformedResponse,
+}
+
+impl std::fmt::Display for AircraftMetadataLookupError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AircraftMetadataLookupError::NotFound => write!(f, "not found"),
+            AircraftMetadataLookupError::Unavailable => write!(f, "unavailable"),
+            AircraftMetadataLookupError::MalformedResponse => write!(f, "malformed response"),
+        }
+    }
+}
+
+impl std::error::Error for AircraftMetadataLookupError {}
+
+/// A source of aircraft identity metadata, keyed by ICAO hex/mode-S (Epic 7,
+/// Story 7.1). `impl Future` (not `async fn` sugar), matching
+/// `RouteLookup::lookup_route`'s exact shape and reasoning -- avoids
+/// `warn(async_fn_in_trait)` on this `pub` trait.
+pub trait AircraftMetadataLookup {
+    fn name(&self) -> &'static str;
+    fn lookup_metadata(
+        &self,
+        icao_hex: &str,
+    ) -> impl std::future::Future<Output = Result<AircraftMetadata, AircraftMetadataLookupError>>;
+}
+
+/// `AircraftMetadataCache`'s own dedicated error type (AD-6 discipline, same
+/// precedent `RouteCacheError` already set) -- a metadata-cache failure and
+/// a route-cache/aircraft-cache failure must stay distinguishable to
+/// whatever calls any of them.
+#[derive(Debug)]
+pub enum AircraftMetadataCacheError {
+    Unavailable(String),
+    QueryFailed(String),
+}
+
+impl std::fmt::Display for AircraftMetadataCacheError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AircraftMetadataCacheError::Unavailable(msg) => write!(f, "unavailable: {msg}"),
+            AircraftMetadataCacheError::QueryFailed(msg) => write!(f, "query failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AircraftMetadataCacheError {}
+
+/// A local cache of previously-looked-up aircraft metadata, keyed by ICAO
+/// hex (Epic 7, Story 7.1). Deliberately "dumb" -- `get_metadata` returns
+/// the cached timestamp alongside the `AircraftMetadata`, but this port
+/// applies no staleness/TTL policy itself, the same "`app/` alone decides
+/// what counts as too old" precedent `RouteCache`/`Cache::get_all_aircraft`
+/// already established (AD-2).
+pub trait AircraftMetadataCache {
+    /// Inserts or updates the cached metadata for `icao_hex`. A second call
+    /// for the same `icao_hex` updates the existing row rather than
+    /// creating a duplicate.
+    fn upsert_metadata(
+        &self,
+        icao_hex: &str,
+        metadata: &AircraftMetadata,
+    ) -> Result<(), AircraftMetadataCacheError>;
+    /// Looks up previously-cached metadata by ICAO hex, alongside when it
+    /// was cached. `Ok(None)` means "not cached yet" -- not an error.
+    fn get_metadata(
+        &self,
+        icao_hex: &str,
+    ) -> Result<Option<(AircraftMetadata, chrono::DateTime<chrono::Utc>)>, AircraftMetadataCacheError>;
+}

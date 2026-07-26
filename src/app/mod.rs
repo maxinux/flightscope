@@ -14,7 +14,8 @@ use std::time::Duration;
 use crate::config::PredictionMode;
 use crate::domain::{self, NormalizedAircraft, Prediction};
 use crate::ports::{
-    AircraftProvider, Cache, LocationError, LocationSource, RouteCache, RouteLookup,
+    AircraftMetadataCache, AircraftMetadataLookup, AircraftProvider, Cache, LocationError,
+    LocationSource, RouteCache, RouteLookup,
 };
 
 /// How old a cached aircraft row can be and still be used as a
@@ -37,6 +38,15 @@ const MAX_CACHE_FALLBACK_AGE_SECONDS: f64 = 24.0 * 60.0 * 60.0;
 /// `domain::visibility_score`/`domain::eta_overhead_minutes`.
 const ROUTE_CACHE_TTL_SECONDS: f64 = 7.0 * 24.0 * 60.0 * 60.0;
 
+/// How long cached aircraft metadata (registration/manufacturer/type/owner)
+/// stays fresh enough to skip an `AircraftMetadataLookup` call (Story 7.2,
+/// mirroring `ROUTE_CACHE_TTL_SECONDS`'s exact reasoning) -- Story 7.1's own
+/// AC #3 already set the direction (30 days, since an aircraft's identity
+/// changes far less often than its route) and the exact number, unlike
+/// `ROUTE_CACHE_TTL_SECONDS`'s own "no formula specified, first-pass
+/// judgment call" situation.
+const AIRCRAFT_METADATA_CACHE_TTL_SECONDS: f64 = 30.0 * 24.0 * 60.0 * 60.0;
+
 // Re-exported so `ui/` can depend on `app/`'s public API instead of
 // reaching into `ports/` directly (AD-1: "ui/ depends only on app/'s public
 // state/API -- never directly on adapters/ or ports/").
@@ -44,6 +54,9 @@ pub use crate::ports::Location;
 // Same reasoning (Story 6.2) -- `ui/fids.rs` needs `Route` to read
 // `top_routes`, but must not import it from `ports/` directly.
 pub use crate::ports::Route;
+// Same reasoning (Story 7.2) -- `ui/detail.rs` needs `AircraftMetadata` to
+// read `resolved_metadata`, but must not import it from `ports/` directly.
+pub use crate::ports::AircraftMetadata;
 
 /// The observer's location as `app/` understands it. `ui/` reads this
 /// instead of a bare `Option<Location>` so a definitive resolution failure
@@ -252,15 +265,33 @@ pub struct AircraftStateManager {
     data_source_status: Arc<Mutex<DataSourceStatus>>,
     observer_location: Arc<Mutex<ObserverLocationState>>,
     live_poll_params: Arc<Mutex<LivePollParams>>,
-    /// Resolved routes for exactly the current top `FIDS_TOP_N` aircraft by
-    /// Visibility Score, keyed by `icao_hex` (Story 6.2, AC #2) -- a
-    /// deliberately *separate*, narrower published value from `snapshot`,
-    /// not joined into `AircraftWithPrediction` itself, so route-lookup
-    /// traffic stays proportionate to what's actually displayed rather than
-    /// attempting a lookup for every aircraft in the full snapshot. Replaced
-    /// wholesale each poll cycle, not merged -- an aircraft that drops out
-    /// of the top N disappears from here too.
+    /// Resolved routes for the current resolution set, keyed by `icao_hex`
+    /// (Story 6.2, AC #2) -- a deliberately *separate*, narrower published
+    /// value from `snapshot`, not joined into `AircraftWithPrediction`
+    /// itself, so route-lookup traffic stays proportionate to what's
+    /// actually displayed rather than attempting a lookup for every aircraft
+    /// in the full snapshot. That resolution set is the top `FIDS_TOP_N` by
+    /// Visibility Score, plus the currently selected aircraft if it's
+    /// outside that set (Story 7.2, AC #1 -- widened from the original
+    /// top-N-only scope). Replaced wholesale each poll cycle, not merged --
+    /// an aircraft that drops out of the resolution set disappears from
+    /// here too.
     top_routes: Arc<Mutex<std::collections::HashMap<String, Route>>>,
+    /// Resolved aircraft metadata (registration/manufacturer/type/registered
+    /// owner) for the same resolution set `top_routes` covers -- top
+    /// `FIDS_TOP_N` by Visibility Score, plus the currently selected
+    /// aircraft if it's outside that set (Story 7.2, AC #1). Same
+    /// replace-wholesale-each-cycle semantics as `top_routes`.
+    resolved_metadata: Arc<Mutex<std::collections::HashMap<String, AircraftMetadata>>>,
+    /// The ICAO hex of the aircraft currently selected in `ui/`'s Detail
+    /// pane, if any (Story 7.2) -- a deliberate, narrow exception to AD-2's
+    /// usual "app/ publishes, ui/ reads" direction: this is a signal *from*
+    /// `ui/` *to* `app/`, read each poll cycle to widen the route/metadata
+    /// resolution set beyond the top `FIDS_TOP_N`. Mirrors `live_poll_params`'s
+    /// existing "ui/ writes, app/'s loop reads every cycle" shape exactly --
+    /// not a new architectural pattern, a second instance of an already-
+    /// accepted one.
+    selected_aircraft: Arc<Mutex<Option<String>>>,
     /// Wakes the polling loop's `tokio::select!` the moment
     /// `apply_settings_change` lands, so a shortened `refresh_interval_s`
     /// takes effect on the *next* fetch rather than waiting out however
@@ -290,6 +321,8 @@ impl AircraftStateManager {
                 prediction_mode: PredictionMode::Off,
             })),
             top_routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            resolved_metadata: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            selected_aircraft: Arc::new(Mutex::new(None)),
             settings_changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
@@ -343,6 +376,46 @@ impl AircraftStateManager {
     /// reasoning as `snapshot_handle()`.
     pub fn top_routes_handle(&self) -> Arc<Mutex<std::collections::HashMap<String, Route>>> {
         Arc::clone(&self.top_routes)
+    }
+
+    /// Resolved metadata for the current resolution set (Story 7.2). Same
+    /// poison-recovery reasoning as `snapshot()`.
+    pub fn resolved_metadata(&self) -> std::collections::HashMap<String, AircraftMetadata> {
+        self.resolved_metadata
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A cheap `Arc::clone` of the internal `resolved_metadata` value, same
+    /// reasoning as `snapshot_handle()`.
+    pub fn resolved_metadata_handle(
+        &self,
+    ) -> Arc<Mutex<std::collections::HashMap<String, AircraftMetadata>>> {
+        Arc::clone(&self.resolved_metadata)
+    }
+
+    /// Sets (or clears) the ICAO hex of the currently-selected aircraft
+    /// (Story 7.2) -- called from `ui/mod.rs` whenever selection changes.
+    /// Same poison-recovery reasoning as every other setter/getter here.
+    pub fn set_selected_aircraft(&self, icao_hex: Option<String>) {
+        *self
+            .selected_aircraft
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = icao_hex;
+        // Review patch: wakes the polling loop immediately, the same
+        // `apply_settings_change` precedent -- without this, a selection
+        // outside the top `FIDS_TOP_N` could sit unresolved for up to a
+        // full `refresh_interval_s` before the next tick happens to fire.
+        self.settings_changed.notify_one();
+    }
+
+    /// A cheap `Arc::clone` of the internal `selected_aircraft` value --
+    /// unlike every other `_handle()` accessor here, this one flows the
+    /// *opposite* direction: `ui/` never reads it back, only the polling
+    /// loop does, each cycle.
+    pub fn selected_aircraft_handle(&self) -> Arc<Mutex<Option<String>>> {
+        Arc::clone(&self.selected_aircraft)
     }
 
     /// The current observer location, as `app/` understands it (Story 4.1
@@ -451,16 +524,20 @@ impl AircraftStateManager {
     /// existing `Err(err) => ...` arm below already uses for provider
     /// failures).
     ///
-    /// `cache`'s bound is `Cache + RouteCache` (Story 6.2), not just `Cache`
-    /// -- `SqliteCache` already implements both (Story 6.1: "the same
-    /// physical `cache.db`, just a second trait on it"), so the one existing
-    /// cache value serves both roles without a second connection. `route_lookup`
-    /// (`Option<L>`, same graceful-degradation precedent as `cache`) gates a
-    /// new per-cycle step (AC #2): for exactly the top `FIDS_TOP_N` aircraft
-    /// by Visibility Score, resolve (from cache if fresh, else via a live
-    /// lookup) and publish their routes to `top_routes` -- skipped entirely,
-    /// leaving `top_routes` untouched, unless *both* `cache` and
-    /// `route_lookup` are configured.
+    /// `cache`'s bound is `Cache + RouteCache + AircraftMetadataCache`
+    /// (Story 6.2, widened again by Story 7.2), not just `Cache` -- `SqliteCache`
+    /// already implements all three (Story 6.1/7.1: "the same physical
+    /// `cache.db`, just more traits on it"), so the one existing cache value
+    /// serves every role without a second connection. `route_lookup`'s bound
+    /// is `RouteLookup + AircraftMetadataLookup` for the identical reason --
+    /// `AdsbdbSource` already implements both. `route_lookup` (`Option<L>`,
+    /// same graceful-degradation precedent as `cache`) gates a per-cycle step
+    /// (AC #2, widened by Story 7.2 AC #1): for the top `FIDS_TOP_N` aircraft
+    /// by Visibility Score *plus the currently selected aircraft if it's
+    /// outside that set*, resolve (from cache if fresh, else via a live
+    /// lookup) and publish both their routes to `top_routes` and their
+    /// metadata to `resolved_metadata` -- skipped entirely, leaving both
+    /// untouched, unless *both* `cache` and `route_lookup` are configured.
     /// Takes `initial_params` as one `LivePollParams` value (Story 4.1
     /// review-anticipated refactor -- this signature used to be 5 loose
     /// positional f64/enum arguments, flagged by Story 3.3's own code
@@ -481,8 +558,8 @@ impl AircraftStateManager {
         initial_params: LivePollParams,
     ) where
         P: AircraftProvider + Send + 'static,
-        C: Cache + RouteCache + Send + 'static,
-        L: RouteLookup + Send + 'static,
+        C: Cache + RouteCache + AircraftMetadataCache + Send + 'static,
+        L: RouteLookup + AircraftMetadataLookup + Send + 'static,
     {
         *self
             .live_poll_params
@@ -493,6 +570,8 @@ impl AircraftStateManager {
         let data_source_status = Arc::clone(&self.data_source_status);
         let live_poll_params = Arc::clone(&self.live_poll_params);
         let top_routes = Arc::clone(&self.top_routes);
+        let resolved_metadata = Arc::clone(&self.resolved_metadata);
+        let selected_aircraft = Arc::clone(&self.selected_aircraft);
         let settings_changed = Arc::clone(&self.settings_changed);
         let initial_refresh_interval_s = initial_params.refresh_interval_s;
         std::thread::spawn(move || {
@@ -618,8 +697,91 @@ impl AircraftStateManager {
                                     params.longitude,
                                     params.radius_km,
                                 );
+                                // Story 7.2, AC #1: the resolution set is the
+                                // top `FIDS_TOP_N` by Visibility Score, plus
+                                // the currently-selected aircraft (read fresh
+                                // each cycle) if it's present anywhere in
+                                // `ranked` but not already in that top-N
+                                // slice. If the selection isn't found in
+                                // `ranked` at all (left the detection radius,
+                                // or never was in it), there's simply no
+                                // aircraft record to key a lookup off of --
+                                // not an error, just nothing extra resolved.
+                                let selected_hex = selected_aircraft
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .clone();
+                                let mut resolution_set: Vec<&RankedAircraft> =
+                                    ranked.iter().take(FIDS_TOP_N).collect();
+                                if let Some(hex) = &selected_hex {
+                                    let already_included = resolution_set
+                                        .iter()
+                                        .any(|entry| &entry.aircraft.icao_hex == hex);
+                                    if !already_included
+                                        && let Some(entry) =
+                                            ranked.iter().find(|entry| &entry.aircraft.icao_hex == hex)
+                                    {
+                                        resolution_set.push(entry);
+                                    }
+                                }
                                 let mut resolved_routes = std::collections::HashMap::new();
-                                for entry in ranked.iter().take(FIDS_TOP_N) {
+                                let mut resolved_metadata_map = std::collections::HashMap::new();
+                                for entry in resolution_set {
+                                    // Metadata resolution runs unconditionally
+                                    // per entry (no callsign dependency,
+                                    // unlike the route lookup just below),
+                                    // keyed by `icao_hex` instead -- mirrors
+                                    // the route logic's exact cache-then-
+                                    // lookup-then-cache-again shape.
+                                    let cached_metadata = match cache.get_metadata(&entry.aircraft.icao_hex)
+                                    {
+                                        Ok(cached) => cached,
+                                        Err(err) => {
+                                            log::warn!(
+                                                "Failed to read cached metadata for {}: {err}",
+                                                entry.aircraft.icao_hex
+                                            );
+                                            None
+                                        }
+                                    };
+                                    let now = chrono::Utc::now();
+                                    let metadata_fresh_enough =
+                                        cached_metadata.as_ref().is_some_and(|(_, cached_at)| {
+                                            *cached_at <= now
+                                                && (now - *cached_at).num_milliseconds() as f64
+                                                    / 1000.0
+                                                    < AIRCRAFT_METADATA_CACHE_TTL_SECONDS
+                                        });
+                                    let metadata = if metadata_fresh_enough {
+                                        cached_metadata.map(|(metadata, _)| metadata)
+                                    } else {
+                                        match route_lookup.lookup_metadata(&entry.aircraft.icao_hex).await
+                                        {
+                                            Ok(metadata) => {
+                                                if let Err(err) = cache
+                                                    .upsert_metadata(&entry.aircraft.icao_hex, &metadata)
+                                                {
+                                                    log::warn!(
+                                                        "Failed to cache metadata for {}: {err}",
+                                                        entry.aircraft.icao_hex
+                                                    );
+                                                }
+                                                Some(metadata)
+                                            }
+                                            Err(err) => {
+                                                log::debug!(
+                                                    "Metadata lookup for {} did not resolve: {err}",
+                                                    entry.aircraft.icao_hex
+                                                );
+                                                cached_metadata.map(|(metadata, _)| metadata)
+                                            }
+                                        }
+                                    };
+                                    if let Some(metadata) = metadata {
+                                        resolved_metadata_map
+                                            .insert(entry.aircraft.icao_hex.clone(), metadata);
+                                    }
+
                                     let Some(callsign) = entry.aircraft.callsign.as_deref() else {
                                         continue;
                                     };
@@ -693,10 +855,26 @@ impl AircraftStateManager {
                                             .insert(entry.aircraft.icao_hex.clone(), route);
                                     }
                                 }
-                                *top_routes
-                                    .lock()
-                                    .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                                    resolved_routes;
+                                // Review patch: both maps are committed
+                                // under one shared critical section (both
+                                // locks acquired before either is released)
+                                // -- otherwise a concurrent UI read could
+                                // pair this cycle's `top_routes` with the
+                                // *previous* cycle's `resolved_metadata`, or
+                                // vice versa, the same "never observe one
+                                // fresh value paired with a stale one"
+                                // concern `snapshot`/`data_source_status`
+                                // already guard against (see `ui/mod.rs`).
+                                {
+                                    let mut top_routes_guard = top_routes
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    let mut resolved_metadata_guard = resolved_metadata
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    *top_routes_guard = resolved_routes;
+                                    *resolved_metadata_guard = resolved_metadata_map;
+                                }
                             }
                         }
                         Err(err) => {
@@ -1139,7 +1317,10 @@ mod tests {
         }
     }
 
-    use crate::ports::{CacheError, RouteCacheError, RouteLookupError};
+    use crate::ports::{
+        AircraftMetadataCacheError, AircraftMetadataLookupError, CacheError, RouteCacheError,
+        RouteLookupError,
+    };
 
     /// A `RouteLookup` that always returns `NotFound` -- for tests that
     /// aren't about route behavior and shouldn't need a real one, same
@@ -1152,6 +1333,21 @@ mod tests {
         }
         async fn lookup_route(&self, _callsign: &str) -> Result<Route, RouteLookupError> {
             Err(RouteLookupError::NotFound)
+        }
+    }
+
+    // Trivial `AircraftMetadataLookup` impl purely to satisfy `start_polling`'s
+    // widened `L: RouteLookup + AircraftMetadataLookup` bound (Story 7.2) --
+    // this double is never used in a metadata-behavior test.
+    impl AircraftMetadataLookup for NoOpRouteLookup {
+        fn name(&self) -> &'static str {
+            "noop"
+        }
+        async fn lookup_metadata(
+            &self,
+            _icao_hex: &str,
+        ) -> Result<AircraftMetadata, AircraftMetadataLookupError> {
+            Err(AircraftMetadataLookupError::NotFound)
         }
     }
 
@@ -1182,6 +1378,28 @@ mod tests {
             &self,
             _callsign: &str,
         ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError> {
+            Ok(None)
+        }
+    }
+
+    // Trivial `AircraftMetadataCache` impl purely to satisfy `start_polling`'s
+    // widened `C: Cache + RouteCache + AircraftMetadataCache` bound (Story
+    // 7.2) -- this double is never used in a metadata-behavior test.
+    impl AircraftMetadataCache for NoOpCache {
+        fn upsert_metadata(
+            &self,
+            _icao_hex: &str,
+            _metadata: &AircraftMetadata,
+        ) -> Result<(), AircraftMetadataCacheError> {
+            Ok(())
+        }
+        fn get_metadata(
+            &self,
+            _icao_hex: &str,
+        ) -> Result<
+            Option<(AircraftMetadata, chrono::DateTime<chrono::Utc>)>,
+            AircraftMetadataCacheError,
+        > {
             Ok(None)
         }
     }
@@ -1227,6 +1445,28 @@ mod tests {
         }
     }
 
+    // Trivial `AircraftMetadataCache` impl purely to satisfy `start_polling`'s
+    // widened bound (Story 7.2) -- this double is never used in a
+    // metadata-behavior test.
+    impl AircraftMetadataCache for RecordingCache {
+        fn upsert_metadata(
+            &self,
+            _icao_hex: &str,
+            _metadata: &AircraftMetadata,
+        ) -> Result<(), AircraftMetadataCacheError> {
+            Ok(())
+        }
+        fn get_metadata(
+            &self,
+            _icao_hex: &str,
+        ) -> Result<
+            Option<(AircraftMetadata, chrono::DateTime<chrono::Utc>)>,
+            AircraftMetadataCacheError,
+        > {
+            Ok(None)
+        }
+    }
+
     /// A `Cache` whose writes always fail -- for AC #4: a failing cache
     /// must not panic the polling loop or prevent the snapshot from
     /// updating.
@@ -1260,6 +1500,29 @@ mod tests {
         }
     }
 
+    impl AircraftMetadataCache for FailingCache {
+        fn upsert_metadata(
+            &self,
+            _icao_hex: &str,
+            _metadata: &AircraftMetadata,
+        ) -> Result<(), AircraftMetadataCacheError> {
+            Err(AircraftMetadataCacheError::QueryFailed(
+                "simulated failure".to_string(),
+            ))
+        }
+        fn get_metadata(
+            &self,
+            _icao_hex: &str,
+        ) -> Result<
+            Option<(AircraftMetadata, chrono::DateTime<chrono::Utc>)>,
+            AircraftMetadataCacheError,
+        > {
+            Err(AircraftMetadataCacheError::QueryFailed(
+                "simulated failure".to_string(),
+            ))
+        }
+    }
+
     /// A `Cache` pre-seeded with data for `get_all_aircraft` to return --
     /// unlike `RecordingCache` (which only records writes), this is a *read*
     /// double for testing the provider-failure cache-fallback path.
@@ -1287,6 +1550,25 @@ mod tests {
             &self,
             _callsign: &str,
         ) -> Result<Option<(Route, chrono::DateTime<chrono::Utc>)>, RouteCacheError> {
+            Ok(None)
+        }
+    }
+
+    impl AircraftMetadataCache for SeededCache {
+        fn upsert_metadata(
+            &self,
+            _icao_hex: &str,
+            _metadata: &AircraftMetadata,
+        ) -> Result<(), AircraftMetadataCacheError> {
+            Ok(())
+        }
+        fn get_metadata(
+            &self,
+            _icao_hex: &str,
+        ) -> Result<
+            Option<(AircraftMetadata, chrono::DateTime<chrono::Utc>)>,
+            AircraftMetadataCacheError,
+        > {
             Ok(None)
         }
     }
@@ -1969,6 +2251,17 @@ mod tests {
         }
     }
 
+    fn sample_metadata() -> AircraftMetadata {
+        AircraftMetadata {
+            registration: "N12345".to_string(),
+            type_description: Some("A330 202".to_string()),
+            icao_type: Some("A332".to_string()),
+            manufacturer: Some("Airbus".to_string()),
+            registered_owner: Some("Sample Airlines".to_string()),
+            photo_url: None,
+        }
+    }
+
     fn sample_aircraft_with_optional_callsign(
         icao_hex: &str,
         callsign: Option<&str>,
@@ -1993,6 +2286,11 @@ mod tests {
     struct FakeRouteLookup {
         queried: Arc<Mutex<Vec<String>>>,
         result: fn(&str) -> Result<Route, RouteLookupError>,
+        /// Same "record calls, configurable fixed result" shape as
+        /// `queried`/`result`, but for `AircraftMetadataLookup` (Story 7.2)
+        /// -- keyed by `icao_hex`, not callsign.
+        metadata_queried: Arc<Mutex<Vec<String>>>,
+        metadata_result: fn(&str) -> Result<AircraftMetadata, AircraftMetadataLookupError>,
     }
 
     impl RouteLookup for FakeRouteLookup {
@@ -2005,6 +2303,22 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(callsign.to_string());
             (self.result)(callsign)
+        }
+    }
+
+    impl AircraftMetadataLookup for FakeRouteLookup {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+        async fn lookup_metadata(
+            &self,
+            icao_hex: &str,
+        ) -> Result<AircraftMetadata, AircraftMetadataLookupError> {
+            self.metadata_queried
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(icao_hex.to_string());
+            (self.metadata_result)(icao_hex)
         }
     }
 
@@ -2027,6 +2341,26 @@ mod tests {
         }
         async fn lookup_route(&self, _callsign: &str) -> Result<Route, RouteLookupError> {
             panic!("route_lookup should not be called when a fresh cache entry exists");
+        }
+    }
+
+    // Trivial, non-panicking `AircraftMetadataLookup` impl -- this double's
+    // panic-on-call guarantee is specifically about *route* resolution
+    // (its own doc comment), and tests using it pair it with a
+    // `RouteAwareCache` that seeds only routes, not metadata. Metadata
+    // resolution runs unconditionally per resolution-set entry (Story 7.2),
+    // so it would always miss that cache and reach this double; making the
+    // metadata side panic too would break every existing route-only test
+    // using this double, not just prove an unrelated code path unreachable.
+    impl AircraftMetadataLookup for PanicsIfLookupCalled {
+        fn name(&self) -> &'static str {
+            "panics_if_called"
+        }
+        async fn lookup_metadata(
+            &self,
+            _icao_hex: &str,
+        ) -> Result<AircraftMetadata, AircraftMetadataLookupError> {
+            Err(AircraftMetadataLookupError::NotFound)
         }
     }
 
@@ -2082,6 +2416,28 @@ mod tests {
         }
     }
 
+    // Trivial `AircraftMetadataCache` impl purely to satisfy `start_polling`'s
+    // widened bound (Story 7.2) -- no route-behavior test using this double
+    // seeds or asserts on metadata.
+    impl AircraftMetadataCache for RouteAwareCache {
+        fn upsert_metadata(
+            &self,
+            _icao_hex: &str,
+            _metadata: &AircraftMetadata,
+        ) -> Result<(), AircraftMetadataCacheError> {
+            Ok(())
+        }
+        fn get_metadata(
+            &self,
+            _icao_hex: &str,
+        ) -> Result<
+            Option<(AircraftMetadata, chrono::DateTime<chrono::Utc>)>,
+            AircraftMetadataCacheError,
+        > {
+            Ok(None)
+        }
+    }
+
     fn six_aircraft_with_ascending_altitude() -> Vec<NormalizedAircraft> {
         (0..6)
             .map(|i| {
@@ -2118,6 +2474,8 @@ mod tests {
         let route_lookup = FakeRouteLookup {
             queried: Arc::clone(&queried),
             result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
         };
         manager.start_polling(
             provider,
@@ -2155,6 +2513,8 @@ mod tests {
         let route_lookup = FakeRouteLookup {
             queried: Arc::clone(&queried),
             result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
         };
         manager.start_polling(
             provider,
@@ -2238,6 +2598,8 @@ mod tests {
         let route_lookup = FakeRouteLookup {
             queried: Arc::clone(&queried),
             result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
         };
         manager.start_polling(
             provider,
@@ -2296,6 +2658,8 @@ mod tests {
         let route_lookup = FakeRouteLookup {
             queried: Arc::clone(&queried),
             result: route_tagged_with_callsign,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
         };
         manager.start_polling(
             provider,
@@ -2347,6 +2711,8 @@ mod tests {
         let route_lookup = FakeRouteLookup {
             queried: Arc::new(Mutex::new(Vec::new())),
             result: |_| Err(RouteLookupError::NotFound),
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
         };
         manager.start_polling(
             provider,
@@ -2389,6 +2755,8 @@ mod tests {
         let route_lookup = FakeRouteLookup {
             queried: Arc::new(Mutex::new(Vec::new())),
             result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: |_| Err(AircraftMetadataLookupError::NotFound),
         };
         manager.start_polling(
             provider,
@@ -2409,6 +2777,272 @@ mod tests {
                 || {
                     let routes = manager.top_routes();
                     routes.contains_key("second") && !routes.contains_key("first")
+                },
+                Duration::from_secs(2)
+            ),
+            "a later cycle's aircraft should replace, not accumulate alongside, an earlier cycle's"
+        );
+    }
+
+    fn always_resolves_to_sample_metadata(
+        _icao_hex: &str,
+    ) -> Result<AircraftMetadata, AircraftMetadataLookupError> {
+        Ok(sample_metadata())
+    }
+
+    #[test]
+    fn route_and_metadata_resolution_includes_the_selected_aircraft_even_when_outside_the_top_n() {
+        let manager = AircraftStateManager::new();
+        // "ac0" has the lowest altitude/Visibility Score of the six -- the
+        // 6th-ranked aircraft, outside the top `FIDS_TOP_N` (5).
+        manager.set_selected_aircraft(Some("ac0".to_string()));
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: six_aircraft_result,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.top_routes().contains_key("ac0")
+                    && manager.resolved_metadata().contains_key("ac0"),
+                Duration::from_secs(2)
+            ),
+            "the selected aircraft, though ranked below the top 5, should still get both a \
+             resolved route and resolved metadata"
+        );
+    }
+
+    #[test]
+    fn selecting_an_aircraft_wakes_the_polling_loop_immediately() {
+        // Review patch regression test: a long refresh interval -- without
+        // waking the loop (`set_selected_aircraft` calling
+        // `settings_changed.notify_one()`, mirroring `apply_settings_change`),
+        // resolution for a newly-selected aircraft would only happen once
+        // however much of this 30s interval was already in flight elapses,
+        // not "immediately" in any practical sense.
+        let manager = AircraftStateManager::new();
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: six_aircraft_result,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            LivePollParams {
+                latitude: 0.0,
+                longitude: 0.0,
+                observer_altitude_m: None,
+                radius_km: 50.0,
+                refresh_interval_s: 30.0,
+                prediction_mode: PredictionMode::Off,
+            },
+        );
+
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "first fetch should happen quickly (a fresh interval's first tick fires immediately)"
+        );
+
+        // "ac0" is outside the top 5 -- selecting it after the first cycle
+        // must not require waiting out the rest of the 30s interval.
+        manager.set_selected_aircraft(Some("ac0".to_string()));
+
+        assert!(
+            wait_until(
+                || manager.resolved_metadata().contains_key("ac0"),
+                Duration::from_secs(2)
+            ),
+            "selecting an aircraft should wake the polling loop immediately, well within 2s, not \
+             wait out the remaining ~30s of the refresh interval"
+        );
+    }
+
+    #[test]
+    fn selected_aircraft_already_inside_the_top_n_is_not_resolved_twice() {
+        let manager = AircraftStateManager::new();
+        // "ac5" has the highest Visibility Score -- already inside the top
+        // `FIDS_TOP_N`; selecting it too must not cause a second lookup for
+        // the same aircraft within one cycle.
+        manager.set_selected_aircraft(Some("ac5".to_string()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        // Bounded to exactly one successful cycle (matches
+        // `route_replace_outcome`'s own "call 0 succeeds, everything after
+        // fails" shape) so `metadata_queried`'s total count can be asserted
+        // directly, rather than conflating multiple polling ticks.
+        let provider = CallCountedProvider {
+            calls: Arc::clone(&calls),
+            outcome_for_call: |call_number| {
+                if call_number == 0 {
+                    six_aircraft_result()
+                } else {
+                    Err(ProviderError::Unavailable)
+                }
+            },
+        };
+        let metadata_queried = Arc::new(Mutex::new(Vec::new()));
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::clone(&metadata_queried),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.resolved_metadata().contains_key("ac5"),
+                Duration::from_secs(2)
+            ),
+            "the top-ranked, already-selected aircraft should still resolve"
+        );
+        // Give the (now-failing) provider a moment to tick again without
+        // producing any further resolution activity, then assert the single
+        // successful cycle only queried "ac5" once.
+        std::thread::sleep(Duration::from_millis(100));
+        let queried = metadata_queried.lock().unwrap();
+        assert_eq!(
+            queried.iter().filter(|hex| *hex == "ac5").count(),
+            1,
+            "an aircraft that is both top-N-ranked and selected must be resolved once, not twice, \
+             per cycle"
+        );
+    }
+
+    #[test]
+    fn selection_pointing_at_a_hex_absent_from_the_current_snapshot_resolves_nothing_extra_and_does_not_panic()
+     {
+        let manager = AircraftStateManager::new();
+        manager.set_selected_aircraft(Some("ghost".to_string()));
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: six_aircraft_result,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.data_source_status() == DataSourceStatus::Live,
+                Duration::from_secs(2)
+            ),
+            "a selection pointing at a hex absent from the snapshot must not panic the polling \
+             thread or block the ordinary fetch/resolution cycle"
+        );
+        assert!(!manager.top_routes().contains_key("ghost"));
+        assert!(!manager.resolved_metadata().contains_key("ghost"));
+    }
+
+    #[test]
+    fn clearing_the_selection_stops_expanding_the_resolution_set_on_the_next_cycle() {
+        let manager = AircraftStateManager::new();
+        manager.set_selected_aircraft(Some("ac0".to_string()));
+        let provider = FakeProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            result: six_aircraft_result,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.resolved_metadata().contains_key("ac0"),
+                Duration::from_secs(2)
+            ),
+            "the selection should be resolved while active"
+        );
+
+        manager.set_selected_aircraft(None);
+
+        assert!(
+            wait_until(
+                || !manager.resolved_metadata().contains_key("ac0")
+                    && !manager.top_routes().contains_key("ac0"),
+                Duration::from_secs(2)
+            ),
+            "once cleared, a later cycle's resolution set should no longer include the \
+             previously-selected, below-the-top-5 aircraft"
+        );
+    }
+
+    #[test]
+    fn resolved_metadata_replaces_rather_than_accumulates_across_cycles() {
+        let manager = AircraftStateManager::new();
+        let provider = CallCountedProvider {
+            calls: Arc::new(AtomicUsize::new(0)),
+            outcome_for_call: route_replace_outcome,
+        };
+        let route_lookup = FakeRouteLookup {
+            queried: Arc::new(Mutex::new(Vec::new())),
+            result: always_resolves_to_sample_route,
+            metadata_queried: Arc::new(Mutex::new(Vec::new())),
+            metadata_result: always_resolves_to_sample_metadata,
+        };
+        manager.start_polling(
+            provider,
+            Some(RouteAwareCache::empty()),
+            Some(route_lookup),
+            test_params(PredictionMode::Off),
+        );
+
+        assert!(
+            wait_until(
+                || manager.resolved_metadata().contains_key("first"),
+                Duration::from_secs(2)
+            ),
+            "first cycle should resolve metadata for 'first'"
+        );
+        assert!(
+            wait_until(
+                || {
+                    let metadata = manager.resolved_metadata();
+                    metadata.contains_key("second") && !metadata.contains_key("first")
                 },
                 Duration::from_secs(2)
             ),

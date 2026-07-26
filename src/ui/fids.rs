@@ -8,15 +8,57 @@
 //! boundary, not an oversight.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-use crate::app::{self, AircraftWithPrediction, ObserverLocationState, RankedAircraft, Route};
+use crate::app::{
+    self, AircraftMetadata, AircraftWithPrediction, ObserverLocationState, RankedAircraft, Route,
+};
 use crate::config::Units;
 use crate::domain;
 
+use super::detail::{resolved_aircraft_type, resolved_manufacturer, resolved_route_text};
 use super::main_list;
 use super::theme;
+
+/// How long each rotating board entry stays displayed before advancing to
+/// the next (Story 7.4, AC #2) -- no formula specified for the exact
+/// number, the same "first-pass judgment call within a stated framing"
+/// honesty this codebase already applies to `ROUTE_CACHE_TTL_SECONDS`/
+/// `domain::visibility_score`.
+pub(super) const FIDS_ROTATION_INTERVAL: Duration = Duration::from_secs(6);
+
+/// Computes which entry should be displayed this frame, and whether the
+/// rotation clock resets (Story 7.4, AC #2/#3/#4) -- pure, so the timing/
+/// clamping/wraparound logic has a direct unit test independent of egui,
+/// the same "extract for testability" precedent this codebase applies
+/// everywhere else.
+///
+/// `len == 0` resets to index 0 and resets `last_rotation` to `now`, so a
+/// later non-empty cycle starts a fresh full interval rather than
+/// inheriting a stale elapsed duration accrued during the empty gap.
+/// Otherwise `current_index` is clamped into `0..len` (AC #3) before
+/// deciding whether to advance. For `len == 1` this computes
+/// `(0 + 1) % 1 == 0` every time it "advances" -- a correct no-op
+/// display-wise (AC #4) even though `last_rotation` still resets each
+/// interval internally; that's harmless.
+pub(super) fn rotation_index_for_frame(
+    current_index: usize,
+    last_rotation: Instant,
+    now: Instant,
+    len: usize,
+) -> (usize, Instant) {
+    if len == 0 {
+        return (0, now);
+    }
+    let clamped = current_index.min(len - 1);
+    if now.duration_since(last_rotation) >= FIDS_ROTATION_INTERVAL {
+        ((clamped + 1) % len, now)
+    } else {
+        (clamped, last_rotation)
+    }
+}
 
 /// Pairs each of the top `app::FIDS_TOP_N` ranked aircraft with its
 /// resolved route, if any is currently published (Story 6.2, AC #2).
@@ -26,27 +68,42 @@ use super::theme;
 pub(super) fn fids_rows<'a>(
     ranked: &'a [RankedAircraft],
     top_routes: &'a HashMap<String, Route>,
-) -> Vec<(&'a RankedAircraft, Option<&'a Route>)> {
+    resolved_metadata: &'a HashMap<String, AircraftMetadata>,
+) -> Vec<(
+    &'a RankedAircraft,
+    Option<&'a Route>,
+    Option<&'a AircraftMetadata>,
+)> {
     ranked
         .iter()
         .take(app::FIDS_TOP_N)
-        .map(|entry| (entry, top_routes.get(&entry.aircraft.icao_hex)))
+        .map(|entry| {
+            (
+                entry,
+                top_routes.get(&entry.aircraft.icao_hex),
+                resolved_metadata.get(&entry.aircraft.icao_hex),
+            )
+        })
         .collect()
 }
 
 /// Renders the FIDS body inside `ui`. Same `Pending`/`Failed`/empty-state
 /// handling as `main_list::render`/`compass::render`, reusing their state
 /// renderers directly rather than duplicating them.
-#[allow(clippy::too_many_arguments)] // each parameter is independently justified above; a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling / main_list::render)
+#[allow(clippy::too_many_arguments)] // each parameter is independently justified above (including `resolved_metadata`/`ctx`/`rotation_index`/`last_rotation`, Story 7.4); a params-struct wrapper isn't warranted by this story's scope (same precedent as app::start_polling / main_list::render)
 pub fn render(
     ui: &mut egui::Ui,
+    ctx: &egui::Context,
     dark_mode: bool,
     aircraft_snapshot: &[AircraftWithPrediction],
     observer_location: &ObserverLocationState,
     detection_radius_km: f64,
     top_routes: &HashMap<String, Route>,
+    resolved_metadata: &HashMap<String, AircraftMetadata>,
     dimmed: bool,
     units: Units,
+    rotation_index: &mut usize,
+    last_rotation: &mut Instant,
 ) {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -71,78 +128,109 @@ pub fn render(
 
     if ranked.is_empty() {
         main_list::render_empty_state(ui, &palette, detection_radius_km);
+        // Resets the rotation clock so a later non-empty cycle starts a
+        // fresh full interval, not one inherited from before this gap.
+        *rotation_index = 0;
+        *last_rotation = Instant::now();
         return;
     }
 
-    for (entry, route) in fids_rows(&ranked, top_routes) {
-        render_row(ui, &palette, entry, route, dimmed, units);
-        ui.add_space(theme::spacing::LIST_ROW_GAP);
-    }
+    let rows = fids_rows(&ranked, top_routes, resolved_metadata);
+    let now = Instant::now();
+    let (index, new_last_rotation) =
+        rotation_index_for_frame(*rotation_index, *last_rotation, now, rows.len());
+    *rotation_index = index;
+    *last_rotation = new_last_rotation;
+
+    let (entry, route, metadata) = rows[*rotation_index];
+    render_board_entry(ui, &palette, entry, route, metadata, dimmed, units);
+
+    // AC #5: keeps the display advancing on its own while the FIDS tab is
+    // active, without requiring user input to trigger a redraw -- scoped to
+    // only this function, which is only ever called while `View::Fids` is
+    // active (see `ui/mod.rs`), not a global always-on repaint timer.
+    ctx.request_repaint_after(
+        FIDS_ROTATION_INTERVAL.saturating_sub(now.duration_since(*last_rotation)),
+    );
 }
 
-fn render_row(
+/// Renders the single currently-rotated-to entry as a departures-board-style
+/// panel (Story 7.4) -- no DESIGN.md token exists for this exact
+/// composition, the same "no spec exists, this story originates it"
+/// situation `ui/detail.rs`'s own panel composition already documents.
+/// Deliberately more prominent than Story 6.2's original cramped row (larger
+/// callsign, more breathing room) since it's now the only thing on screen,
+/// not one of five.
+fn render_board_entry(
     ui: &mut egui::Ui,
     palette: &theme::Palette,
     entry: &RankedAircraft,
     route: Option<&Route>,
+    metadata: Option<&AircraftMetadata>,
     dimmed: bool,
     units: Units,
 ) {
     let callsign_color = main_list::dimmed_ink_color(dimmed, palette);
     egui::Frame::new()
         .fill(palette.surface_raised)
-        .corner_radius(theme::rounding::SM)
+        .corner_radius(theme::rounding::MD)
         .inner_margin(egui::Margin::symmetric(
+            theme::spacing::S6 as i8,
             theme::spacing::S4 as i8,
-            theme::spacing::S3 as i8,
         ))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.label(
-                        egui::RichText::new(entry.aircraft.callsign.as_deref().unwrap_or("—"))
-                            .font(theme::font_id_data())
-                            .color(callsign_color),
-                    );
-
-                    let aircraft_type = entry.aircraft.aircraft_type.as_deref().unwrap_or("—");
-                    ui.label(
-                        egui::RichText::new(aircraft_type)
-                            .font(theme::font_id_ui())
-                            .color(palette.ink_secondary),
-                    );
-                });
-
-                ui.add_space(theme::spacing::S4);
+            ui.vertical(|ui| {
+                // Callsign, big -- matches the Aircraft Detail panel's own
+                // "big callsign" treatment, more prominent than Story 6.2's
+                // original row-sized `font_id_data()`.
                 ui.label(
-                    egui::RichText::new(main_list::format_distance(entry.distance_km, units))
+                    egui::RichText::new(entry.aircraft.callsign.as_deref().unwrap_or("—"))
+                        .font(theme::font_id_data_lg())
+                        .color(callsign_color),
+                );
+                ui.add_space(theme::spacing::S2);
+
+                // Hardware: type + manufacturer where resolved (AC #1) --
+                // reuses `detail::resolved_aircraft_type`/`resolved_manufacturer`
+                // rather than reimplementing their fallback logic a third time.
+                let aircraft_type = resolved_aircraft_type(&entry.aircraft, metadata);
+                let manufacturer = resolved_manufacturer(&entry.aircraft, metadata);
+                ui.label(
+                    egui::RichText::new(format!("{aircraft_type} · {manufacturer}"))
                         .font(theme::font_id_ui())
                         .color(palette.ink_secondary),
                 );
+                ui.add_space(theme::spacing::S3);
 
-                ui.add_space(theme::spacing::S4);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} {:.0}°",
-                        domain::compass_abbreviation(entry.bearing_deg),
-                        entry.bearing_deg
-                    ))
-                    .font(theme::font_id_ui())
-                    .color(palette.ink_secondary),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(main_list::format_distance(entry.distance_km, units))
+                            .font(theme::font_id_ui())
+                            .color(palette.ink_secondary),
+                    );
+                    ui.add_space(theme::spacing::S4);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {:.0}°",
+                            domain::compass_abbreviation(entry.bearing_deg),
+                            entry.bearing_deg
+                        ))
+                        .font(theme::font_id_ui())
+                        .color(palette.ink_secondary),
+                    );
+                });
+                ui.add_space(theme::spacing::S3);
 
-                ui.add_space(theme::spacing::S4);
                 // The route is this view's headline datum (the whole reason
                 // Epic 6 exists) -- rendered in `accent_amber`, DESIGN.md's
                 // "eye should land here first" signal color, same treatment
                 // reserved elsewhere for primary/top-ranked content. Persists
                 // through `dimmed` (unlike `ink_primary`/`ink_secondary`),
                 // matching `confidence_badge.rs`'s own established precedent
-                // that accent colors are untouched by dimming.
-                let route_text = domain::format_route(
-                    route.map(|r| r.origin_icao.as_str()),
-                    route.map(|r| r.destination_icao.as_str()),
-                );
+                // that accent colors are untouched by dimming. Reuses
+                // `detail::resolved_route_text` rather than a third
+                // duplicate `domain::format_route` call site.
+                let route_text = resolved_route_text(route);
                 ui.label(
                     egui::RichText::new(route_text)
                         .font(theme::font_id_data())
@@ -198,25 +286,41 @@ mod tests {
         }
     }
 
+    fn sample_metadata() -> AircraftMetadata {
+        AircraftMetadata {
+            registration: "N12345".to_string(),
+            type_description: Some("A330 202".to_string()),
+            icao_type: Some("A332".to_string()),
+            manufacturer: Some("Airbus".to_string()),
+            registered_owner: Some("Sample Airlines".to_string()),
+            photo_url: None,
+        }
+    }
+
     #[test]
-    fn fids_rows_pairs_each_entry_with_its_resolved_route_when_present() {
+    fn fids_rows_pairs_each_entry_with_its_resolved_route_and_metadata_when_present() {
         let ranked = vec![sample_ranked("abc123")];
         let mut top_routes = HashMap::new();
         top_routes.insert("abc123".to_string(), sample_route());
+        let mut resolved_metadata = HashMap::new();
+        resolved_metadata.insert("abc123".to_string(), sample_metadata());
 
-        let rows = fids_rows(&ranked, &top_routes);
+        let rows = fids_rows(&ranked, &top_routes, &resolved_metadata);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, Some(&sample_route()));
+        assert_eq!(rows[0].2, Some(&sample_metadata()));
     }
 
     #[test]
     fn fids_rows_pairs_an_unresolved_entry_with_none() {
         let ranked = vec![sample_ranked("abc123")];
         let top_routes = HashMap::new();
+        let resolved_metadata = HashMap::new();
 
-        let rows = fids_rows(&ranked, &top_routes);
+        let rows = fids_rows(&ranked, &top_routes, &resolved_metadata);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].1, None);
+        assert_eq!(rows[0].2, None);
     }
 
     #[test]
@@ -225,8 +329,9 @@ mod tests {
             .map(|i| sample_ranked(&format!("ac{i}")))
             .collect();
         let top_routes = HashMap::new();
+        let resolved_metadata = HashMap::new();
 
-        let rows = fids_rows(&ranked, &top_routes);
+        let rows = fids_rows(&ranked, &top_routes, &resolved_metadata);
         assert_eq!(rows.len(), app::FIDS_TOP_N);
     }
 
@@ -234,9 +339,63 @@ mod tests {
     fn fids_rows_with_fewer_than_fids_top_n_returns_all_of_them() {
         let ranked = vec![sample_ranked("abc123"), sample_ranked("def456")];
         let top_routes = HashMap::new();
+        let resolved_metadata = HashMap::new();
 
-        let rows = fids_rows(&ranked, &top_routes);
+        let rows = fids_rows(&ranked, &top_routes, &resolved_metadata);
         assert_eq!(rows.len(), 2);
+    }
+
+    #[test]
+    fn rotation_index_for_frame_advances_once_the_interval_has_elapsed() {
+        let last_rotation = Instant::now() - FIDS_ROTATION_INTERVAL;
+        let now = Instant::now();
+        let (index, new_last) = rotation_index_for_frame(0, last_rotation, now, 3);
+        assert_eq!(index, 1);
+        assert_eq!(new_last, now);
+    }
+
+    #[test]
+    fn rotation_index_for_frame_wraps_back_to_the_first_after_the_last() {
+        let last_rotation = Instant::now() - FIDS_ROTATION_INTERVAL;
+        let now = Instant::now();
+        let (index, _) = rotation_index_for_frame(2, last_rotation, now, 3);
+        assert_eq!(index, 0);
+    }
+
+    #[test]
+    fn rotation_index_for_frame_stays_put_before_the_interval_elapses() {
+        let last_rotation = Instant::now();
+        let now = last_rotation;
+        let (index, new_last) = rotation_index_for_frame(1, last_rotation, now, 3);
+        assert_eq!(index, 1);
+        assert_eq!(new_last, last_rotation);
+    }
+
+    #[test]
+    fn rotation_index_for_frame_clamps_an_out_of_range_index_down() {
+        // The list shrank (e.g. from 5 to 2 entries) since the last frame --
+        // an index of 4 is no longer valid.
+        let last_rotation = Instant::now();
+        let now = last_rotation;
+        let (index, _) = rotation_index_for_frame(4, last_rotation, now, 2);
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn rotation_index_for_frame_resets_to_zero_and_resets_the_clock_when_empty() {
+        let last_rotation = Instant::now() - FIDS_ROTATION_INTERVAL * 10;
+        let now = Instant::now();
+        let (index, new_last) = rotation_index_for_frame(3, last_rotation, now, 0);
+        assert_eq!(index, 0);
+        assert_eq!(new_last, now);
+    }
+
+    #[test]
+    fn rotation_index_for_frame_is_a_no_op_with_exactly_one_entry() {
+        let last_rotation = Instant::now() - FIDS_ROTATION_INTERVAL;
+        let now = Instant::now();
+        let (index, _) = rotation_index_for_frame(0, last_rotation, now, 1);
+        assert_eq!(index, 0);
     }
 
     #[test]
@@ -248,7 +407,7 @@ mod tests {
             longitude: 0.0,
             altitude_m: None,
         });
-        let aircraft = NormalizedAircraft {
+        let aircraft_a = NormalizedAircraft {
             icao_hex: "abc123".to_string(),
             callsign: Some("UAL123".to_string()),
             registration: None,
@@ -268,39 +427,102 @@ mod tests {
             category: None,
             data_timestamp: chrono::Utc::now(),
         };
-        let snapshot = vec![AircraftWithPrediction {
-            aircraft,
+        let mut aircraft_b = aircraft_a.clone();
+        aircraft_b.icao_hex = "def456".to_string();
+        aircraft_b.callsign = Some("SWA456".to_string());
+
+        let single_snapshot = vec![AircraftWithPrediction {
+            aircraft: aircraft_a.clone(),
             prediction: None,
         }];
+        let multi_snapshot = vec![
+            AircraftWithPrediction {
+                aircraft: aircraft_a,
+                prediction: None,
+            },
+            AircraftWithPrediction {
+                aircraft: aircraft_b,
+                prediction: None,
+            },
+        ];
         let mut with_route = HashMap::new();
         with_route.insert("abc123".to_string(), sample_route());
         let without_route = HashMap::new();
+        let mut with_metadata = HashMap::new();
+        with_metadata.insert("abc123".to_string(), sample_metadata());
+        let without_metadata = HashMap::new();
 
         let cases: [(
             Vec<AircraftWithPrediction>,
             ObserverLocationState,
             &HashMap<String, Route>,
-        ); 5] = [
-            (Vec::new(), ObserverLocationState::Pending, &without_route),
-            (Vec::new(), ObserverLocationState::Failed, &without_route),
-            (Vec::new(), resolved.clone(), &without_route), // Empty state
-            (snapshot.clone(), resolved.clone(), &without_route), // Populated, route unresolved
-            (snapshot, resolved, &with_route),              // Populated, route resolved
+            &HashMap<String, AircraftMetadata>,
+            usize, // rotation_index to start from
+        ); 6] = [
+            (
+                Vec::new(),
+                ObserverLocationState::Pending,
+                &without_route,
+                &without_metadata,
+                0,
+            ),
+            (
+                Vec::new(),
+                ObserverLocationState::Failed,
+                &without_route,
+                &without_metadata,
+                0,
+            ),
+            (
+                Vec::new(),
+                resolved.clone(),
+                &without_route,
+                &without_metadata,
+                0,
+            ), // Empty state
+            (
+                single_snapshot.clone(),
+                resolved.clone(),
+                &without_route,
+                &without_metadata,
+                0,
+            ), // Populated, nothing resolved
+            (
+                single_snapshot,
+                resolved.clone(),
+                &with_route,
+                &with_metadata,
+                0,
+            ), // Populated, route + metadata resolved
+            (
+                multi_snapshot,
+                resolved,
+                &with_route,
+                &with_metadata,
+                1, // exercises a non-zero starting rotation_index
+            ),
         ];
 
         for dark_mode in [true, false] {
             for dimmed in [true, false] {
-                for (snapshot, state, top_routes) in &cases {
+                for (snapshot, state, top_routes, resolved_metadata, start_index) in &cases {
+                    let mut rotation_index = *start_index;
+                    let mut last_rotation = Instant::now();
                     egui::__run_test_ui(|ui| {
+                        let ctx = ui.ctx().clone();
                         render(
                             ui,
+                            &ctx,
                             dark_mode,
                             snapshot,
                             state,
                             50.0,
                             top_routes,
+                            resolved_metadata,
                             dimmed,
                             Units::Imperial,
+                            &mut rotation_index,
+                            &mut last_rotation,
                         );
                     });
                 }

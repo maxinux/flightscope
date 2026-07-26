@@ -41,7 +41,7 @@
 # - Retrospective appends its action items to action_items; sprint-status surfaces open ones
 
 generated: 2026-07-21
-last_updated: 2026-07-24
+last_updated: 2026-07-26
 project: FlightScope
 project_key: NOKEY
 tracking_system: file-system
@@ -82,3 +82,10 @@ development_status:
   6-1-route-lookup-adapter-local-route-cache: done
   6-2-fids-top-5-flight-board: done
   epic-6-retrospective: optional
+
+  epic-7: in-progress
+  7-1-aircraft-metadata-lookup-adapter-local-metadata-cache: done
+  7-2-selection-aware-resolution-and-detail-pane-wiring: done
+  7-3-enrich-main-list-rows-with-resolved-data: done
+  7-4-fids-rotating-single-aircraft-board: in-progress
+  epic-7-retrospective: optional

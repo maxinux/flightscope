@@ -148,6 +148,7 @@ FR22: Epic 4 - Settings UI
 FR3 (route sub-field): Epic 6 - completes the origin/destination display FR3 always specified but Story 1.3/1.5 could never deliver (no live-position provider carries route data)
 FR19 (airline/airport metadata): Epic 6 - completes the airline/airport caching FR19 always specified but Story 3.3 could never deliver (same root cause as above)
 FR23 (new, epics.md-only -- not in the original prd.md): Epic 6 - FIDS-style top-5 flight board
+FR3 (registration/manufacturer/operator/owner sub-fields, completes): Epic 7 - completes the remaining identity fields FR3 always specified (registration, owner, manufacturer, operator) that no provider's live-position feed has ever carried, the same root cause Epic 6 already fixed for FR3's route sub-field
 
 ## Epic List
 
@@ -174,6 +175,10 @@ Users can run FlightScope on OpenSky Network instead of (or as an alternative to
 ### Epic 6: The Big Board
 Users can see a departures-board-style view of the top 5 nearby aircraft with their actual route (where each one is coming from and headed to) — closing a gap the PRD carried from the very start (FR3's own route field, FR19's "airline and airport metadata" caching) but no live-position provider (ADS-B Exchange, OpenSky) has ever been able to fill, since neither carries route data in their position feeds. A new free route-lookup adapter (adsbdb.com, verified live during this epic's creation) supplies it, cached locally so repeat callsigns don't re-query on every sighting. **Scope boundary, disclosed:** this delivers *route* (origin/destination airports), not literal scheduled departure/arrival clock times — no data source this project uses (or was approved for this pass) carries real schedule times; a commercial flight-schedule API was considered and explicitly declined in favor of the free option.
 **FRs covered:** FR3 (route sub-field, completes), FR19 (airline/airport metadata, completes), FR23 (new)
+
+### Epic 7: The Full Manifest
+Users get the rest of FR3's promised identity fields — registration, manufacturer, type, and registered owner/operator — for whichever aircraft they actually select, not just the current top 5; the Main List's own placeholder dashes get the same fix wherever that data is already being resolved; and the FIDS tab becomes a proper single-aircraft rotating board instead of a static 5-row list. Reuses Epic 6's `adsbdb.com` adapter and cache pattern for a sibling aircraft-metadata endpoint rather than introducing a second data source.
+**FRs covered:** FR3 (registration/manufacturer/operator/owner sub-fields, completes), FR23 (refines: single rotating display, not a static list)
 
 ## Epic 1: See What's Overhead
 
@@ -487,3 +492,107 @@ So that I can see at a glance what's overhead and where each one is coming from 
 **Given** this epic's disclosed scope boundary
 **When** the FIDS row renders
 **Then** it shows origin/destination airports (from Story 6.1), not literal scheduled departure/arrival clock times — no data source in this project provides real schedule times
+
+## Epic 7: The Full Manifest
+
+Users can select any nearby aircraft — not just one of the current top 5 — and actually see its registration, manufacturer, type, and registered owner/operator, instead of a wall of "—" placeholders. FR3 has specified these fields since the very first epic, but no live-position feed (ADS-B Exchange, OpenSky) has ever carried them: `NormalizedAircraft.manufacturer`/`operator` have been `None` for every aircraft since Story 1.3, by the same disclosed root cause Epic 6 already fixed for FR3's route sub-field. This epic closes the rest of that gap with a sibling lookup against the same free `adsbdb.com` API Epic 6 already depends on (`GET https://api.adsbdb.com/v0/aircraft/{mode_s}`, no authentication, verified live during this epic's creation), locally cached the same way. It also fixes two display bugs this gap left behind — the Main List's identity line permanently showing placeholder dashes for airline/route, and the Detail pane's "Route" field reading a domain field (`aircraft.origin`/`destination`) that Story 1.3 disclosed would always be `None` even though Story 6.1/6.2 built a working route-resolution pipeline that simply was never wired into the Detail pane — and turns the FIDS tab from a static 5-row list into a single rotating "big board" entry. **Scope boundary, disclosed:** `adsbdb.com`'s aircraft record exposes one "registered owner" concept, not separate owner and operator data, so the Detail pane's previously separate, always-empty "Owner" row is merged into a single "Operator / Owner" row rather than fabricating a distinction the data doesn't make — the same "make the call, disclose it" precedent Epic 6 set for its own schedule-time scope boundary. The API also returns an aircraft photo URL when available (`url_photo`); this epic stores it if present but does not render an image, since loading a remote texture into egui is a distinct effort from this epic's text-field scope — left for a future story.
+
+### Story 7.1: Aircraft Metadata Lookup Adapter + Local Metadata Cache
+
+As a user,
+I want FlightScope to know a nearby aircraft's registration, manufacturer, type, and registered owner/operator,
+So that the Detail pane and other views can show who and what I'm actually looking at, not just its callsign and position.
+
+**Acceptance Criteria:**
+
+**Given** a valid ICAO hex (mode-S) identifier
+**When** FlightScope looks up its aircraft metadata
+**Then** it queries `adsbdb.com`'s aircraft endpoint (`GET https://api.adsbdb.com/v0/aircraft/{mode_s}`, no authentication required, verified live during this story's creation) via a new `AircraftMetadataLookup` port + adapter, normalizing the response into a new `ports::AircraftMetadata` type (registration, manufacturer, type description, ICAO type designator, registered owner/operator name, optional photo URL) — no provider-identity branching outside this adapter file (AD-3)
+
+**Given** an ICAO hex with no metadata on record
+**When** the lookup returns HTTP 404 (`adsbdb.com`'s documented `{"response":"unknown aircraft"}` body — a different, incompatible shape from the success response, same as Story 6.1's callsign endpoint)
+**Then** it returns `AircraftMetadataLookupError::NotFound`, not a hard failure — plenty of real-world aircraft (foreign military, unregistered, or simply not in this free registry) genuinely have no record, matching Story 6.1's identical precedent for unrouted callsigns
+
+**Given** an ICAO hex whose metadata was already looked up recently
+**When** it's looked up again
+**Then** the result is served from a new local SQLite cache (`AircraftMetadataCache` port, implemented alongside `Cache`/`RouteCache` on `SqliteCache` via a new `aircraft_metadata_cache` table keyed by ICAO hex) rather than re-querying `adsbdb.com` — an aircraft's registration/manufacturer/owner changes far less often than its route, so this cache uses a longer TTL (30 days) than Story 6.1's 7-day route cache, a deliberately different lifetime for a deliberately different kind of fact
+
+**Given** the same underlying `adsbdb.com` API this project already depends on (Story 6.1)
+**When** this adapter is implemented
+**Then** it lives in `adapters/route/adsbdb.rs` as a second trait implementation on the existing `AdsbdbSource` struct (mirroring how `SqliteCache` already implements both `Cache` and `RouteCache` on one struct) rather than a duplicate HTTP client, since it's the same base URL, same client, same host
+
+### Story 7.2: Selection-Aware Metadata & Route Resolution, Wired into the Detail Pane
+
+As a user,
+I want the Aircraft Detail pane to actually show registration, manufacturer, type, operator, and route for whichever aircraft I select,
+So that tapping any aircraft — not just one of the current top 5 — gives me its real identity, not a wall of "—".
+
+**Acceptance Criteria:**
+
+**Given** Story 6.2's existing route resolution is scoped to only the top `FIDS_TOP_N` aircraft by Visibility Score (AD-4 deviation, disclosed in Epic 6)
+**When** the user selects an aircraft in Main List or Compass View that is outside that top-N set
+**Then** `app/`'s poll cycle also resolves (and caches) that selected aircraft's route and metadata each cycle — via a new `AircraftStateManager::set_selected_aircraft(&self, icao_hex: Option<String>)` / `selected_aircraft_handle()` pair that `ui/mod.rs` calls whenever selection changes — so the resolution set each cycle is "top `FIDS_TOP_N`, plus the current selection if different," not the full visible list
+
+**Given** a resolved route and/or metadata exists for the selected aircraft
+**When** the Aircraft Detail pane (`ui/detail.rs`) renders
+**Then** Registration, Manufacturer, and Type prefer the resolved `AircraftMetadata` value over the live-feed's own field only when the live feed didn't supply one (e.g. OpenSky never supplies `registration`/`aircraft_type` at all; ADS-B Exchange sometimes does) — the live feed's own value wins whenever both exist, since it's fresher, with the resolved metadata purely as fallback, never an override
+
+**Given** `adsbdb.com`'s aircraft metadata only exposes a single "registered owner" concept, not separate owner and operator data
+**When** the Detail pane renders
+**Then** the previously separate, always-hardcoded-"—" "Owner" row is removed and merged into a single "Operator / Owner" row sourced from the resolved metadata's registered-owner field — this epic's disclosed scope boundary, not an oversight
+
+**Given** the Detail pane's "Route" field currently reads `aircraft.origin`/`aircraft.destination`, which are permanently `None` (Story 1.3's disclosed scope boundary — no live feed ever populates them)
+**When** the Detail pane renders
+**Then** it reads the resolved `Route` instead (from this story's selection-aware resolution, or from `top_routes` if the selected aircraft is already in the top-N set) — the dead read is deleted, not left in place alongside the fix
+
+**Given** no metadata or route has resolved yet for a newly-selected aircraft (still in flight to `adsbdb.com`, or the lookup came back `NotFound`)
+**When** the Detail pane renders
+**Then** it shows the existing "—" placeholder for whichever fields aren't yet available, exactly as it does today — no spinner or loading state is introduced for this (matches Story 6.2's identical "pending/unavailable" precedent for FIDS route cells)
+
+### Story 7.3: Enrich Main List Rows With Resolved Route and Type Data
+
+As a user,
+I want the Main List's identity line to show real airline and route information when it's available, instead of a row of em-dashes,
+So that the list itself is useful at a glance, not just the Detail pane.
+
+**Acceptance Criteria:**
+
+**Given** an aircraft row in `ui/main_list.rs` currently renders its identity line as `"{airline} · {aircraft_type} · {route}"`, where `airline` and `route` are unconditionally `"—"` today (Story 1.3's scope boundary — `airline`/`origin`/`destination` were always `None`)
+**When** that aircraft is one Story 7.2's selection-aware resolution (or Story 6.2's top-N FIDS resolution) has already resolved a route for this poll cycle
+**Then** the identity line shows the real airline name and `format_route(...)` output for that aircraft instead of the placeholder dashes
+
+**Given** an aircraft row whose `aircraft_type` field is empty on the live feed (OpenSky never supplies it)
+**When** resolved `AircraftMetadata` (Story 7.1) is available for that aircraft
+**Then** the row falls back to the metadata's ICAO type designator for the type portion of the identity line, the same fallback-not-override precedent Story 7.2 establishes for the Detail pane
+
+**Given** this story does not expand route/metadata resolution beyond what Stories 6.2/7.2 already resolve each cycle (top `FIDS_TOP_N` plus the current selection)
+**When** an aircraft further down the Main List has no resolved data
+**Then** its identity line keeps showing "—" for the unresolved portions exactly as today — this story is a display-layer fix for data that's already being fetched, not a new resolution-scope expansion (that would reintroduce the unproportionate-traffic problem Epic 6's AD-4 deviation specifically avoided)
+
+### Story 7.4: FIDS Rotating Single-Aircraft Board
+
+As a user,
+I want the FIDS tab to show one aircraft at a time, cycling through the top 5, instead of a static list,
+So that it reads like an actual departures board — one flight's full details at a glance, not a cramped 5-row table.
+
+**Acceptance Criteria:**
+
+**Given** the user is on the FIDS tab
+**When** it renders
+**Then** it shows exactly one aircraft's full board entry (callsign, hardware/type, manufacturer where resolved, distance, bearing, and route) at a time — no list of the other 4 rendered below or alongside it, replacing Story 6.2's static 5-row layout entirely
+
+**Given** more than one aircraft is in the current top-`FIDS_TOP_N` set
+**When** roughly `FIDS_ROTATION_INTERVAL` (6 seconds) elapses since the last switch
+**Then** the displayed entry advances to the next aircraft in the ranked top-N list, wrapping back to the first after the last — rotation state (current index, last-switched timestamp) lives in `FlightScopeApp` (`ui/mod.rs`) as ephemeral UI-local state, not `app/`, since it's purely a presentation concern (the same "ui-local, not app-owned" precedent `main_list.rs`'s own `the_one_icao_hex` selection state already sets)
+
+**Given** the top-N set's membership or order changes between rotations (an aircraft entered/left detection range, or the ranking reshuffled)
+**When** the rotation timer next fires or the view re-renders
+**Then** the current index clamps into the new list's bounds rather than panicking or showing a stale/out-of-range entry
+
+**Given** exactly one aircraft (or zero) is in the top-N set
+**When** the FIDS tab renders
+**Then** rotation is a no-op (one aircraft: it just stays displayed; zero: the existing empty state renders, unchanged from Story 6.2)
+
+**Given** egui is an immediate-mode UI with no built-in timer/animation ticking
+**When** the FIDS tab is the active view
+**Then** the render call requests a repaint scheduled for the remaining time until the next rotation (`ctx.request_repaint_after`), so the display advances on its own without requiring user input to trigger a redraw — scoped to only while the FIDS tab is active, not a global always-on repaint timer for the whole app

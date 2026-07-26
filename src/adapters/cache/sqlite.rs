@@ -14,7 +14,10 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::domain::NormalizedAircraft;
-use crate::ports::{Cache, CacheError, Route, RouteCache, RouteCacheError};
+use crate::ports::{
+    AircraftMetadata, AircraftMetadataCache, AircraftMetadataCacheError, Cache, CacheError, Route,
+    RouteCache, RouteCacheError,
+};
 
 /// Resolves the cache database file path via XDG conventions:
 /// `$XDG_CACHE_HOME/flightscope/cache.db`, falling back to
@@ -61,6 +64,16 @@ const CREATE_TABLE_SQL: &str = "
         destination_iata TEXT,
         destination_name TEXT NOT NULL,
         airline_name TEXT,
+        cached_at TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS aircraft_metadata_cache (
+        icao_hex TEXT PRIMARY KEY,
+        registration TEXT NOT NULL,
+        type_description TEXT,
+        icao_type TEXT,
+        manufacturer TEXT,
+        registered_owner TEXT,
+        photo_url TEXT,
         cached_at TEXT NOT NULL
     )";
 
@@ -255,6 +268,73 @@ impl RouteCache for SqliteCache {
             )
             .optional()
             .map_err(|e| RouteCacheError::QueryFailed(e.to_string()))
+    }
+}
+
+/// Maps one `SELECT`ed row to a `(AircraftMetadata, DateTime<Utc>)` pair --
+/// mirrors `row_to_route`'s exact convention, so write-side field order
+/// (`upsert_metadata`) and read-side field order (`get_metadata`) can't
+/// silently drift apart from each other.
+fn row_to_metadata(row: &rusqlite::Row<'_>) -> rusqlite::Result<(AircraftMetadata, DateTime<Utc>)> {
+    let metadata = AircraftMetadata {
+        registration: row.get(0)?,
+        type_description: row.get(1)?,
+        icao_type: row.get(2)?,
+        manufacturer: row.get(3)?,
+        registered_owner: row.get(4)?,
+        photo_url: row.get(5)?,
+    };
+    let cached_at: DateTime<Utc> = row.get(6)?;
+    Ok((metadata, cached_at))
+}
+
+impl AircraftMetadataCache for SqliteCache {
+    fn upsert_metadata(
+        &self,
+        icao_hex: &str,
+        metadata: &AircraftMetadata,
+    ) -> Result<(), AircraftMetadataCacheError> {
+        // Trimmed and lowercased to match `NormalizedAircraft.icao_hex`'s
+        // established lowercase convention -- without this, a caller keying
+        // the cache with a differently-cased hex than the one used for the
+        // HTTP lookup would silently never hit the cache for that aircraft.
+        let icao_hex = icao_hex.trim().to_lowercase();
+        self.conn
+            .execute(
+                "INSERT OR REPLACE INTO aircraft_metadata_cache (
+                    icao_hex, registration, type_description, icao_type,
+                    manufacturer, registered_owner, photo_url, cached_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    icao_hex,
+                    metadata.registration,
+                    metadata.type_description,
+                    metadata.icao_type,
+                    metadata.manufacturer,
+                    metadata.registered_owner,
+                    metadata.photo_url,
+                    Utc::now(),
+                ],
+            )
+            .map_err(|e| AircraftMetadataCacheError::QueryFailed(e.to_string()))?;
+        Ok(())
+    }
+
+    fn get_metadata(
+        &self,
+        icao_hex: &str,
+    ) -> Result<Option<(AircraftMetadata, DateTime<Utc>)>, AircraftMetadataCacheError> {
+        let icao_hex = icao_hex.trim().to_lowercase();
+        self.conn
+            .query_row(
+                "SELECT registration, type_description, icao_type,
+                        manufacturer, registered_owner, photo_url, cached_at
+                 FROM aircraft_metadata_cache WHERE icao_hex = ?1",
+                params![icao_hex],
+                row_to_metadata,
+            )
+            .optional()
+            .map_err(|e| AircraftMetadataCacheError::QueryFailed(e.to_string()))
     }
 }
 
@@ -491,5 +571,96 @@ mod tests {
 
         assert!(cache.get_aircraft("abc123").unwrap().is_some());
         assert!(cache.get_route("UAL123").unwrap().is_some());
+    }
+
+    fn sample_metadata() -> AircraftMetadata {
+        AircraftMetadata {
+            registration: "EI-EJG".to_string(),
+            type_description: Some("A330 202".to_string()),
+            icao_type: Some("A332".to_string()),
+            manufacturer: Some("Airbus".to_string()),
+            registered_owner: Some("Italia Trasporto Aereo".to_string()),
+            photo_url: Some(
+                "https://airport-data.com/images/aircraft/001/747/001747494.jpg".to_string(),
+            ),
+        }
+    }
+
+    #[test]
+    fn get_metadata_for_never_inserted_icao_hex_returns_none() {
+        let cache = SqliteCache::open_in_memory();
+        assert_eq!(cache.get_metadata("4ca87c").unwrap(), None);
+    }
+
+    #[test]
+    fn upsert_then_get_metadata_round_trips_every_field() {
+        let cache = SqliteCache::open_in_memory();
+        let metadata = sample_metadata();
+        cache.upsert_metadata("4ca87c", &metadata).unwrap();
+        let (fetched, _cached_at) = cache.get_metadata("4ca87c").unwrap().unwrap();
+        assert_eq!(fetched, metadata);
+    }
+
+    #[test]
+    fn upsert_with_a_padded_uppercase_icao_hex_is_found_by_get_with_the_trimmed_lowercase_equivalent()
+     {
+        let cache = SqliteCache::open_in_memory();
+        let metadata = sample_metadata();
+        cache.upsert_metadata("  4CA87C  ", &metadata).unwrap();
+        let (fetched, _cached_at) = cache.get_metadata("4ca87c").unwrap().unwrap();
+        assert_eq!(fetched, metadata);
+    }
+
+    #[test]
+    fn upsert_then_get_metadata_preserves_the_cached_at_timestamp() {
+        let cache = SqliteCache::open_in_memory();
+        let before = Utc::now();
+        cache.upsert_metadata("4ca87c", &sample_metadata()).unwrap();
+        let after = Utc::now();
+
+        let (_metadata, cached_at) = cache.get_metadata("4ca87c").unwrap().unwrap();
+        assert!(
+            cached_at >= before && cached_at <= after,
+            "cached_at ({cached_at}) should fall between {before} and {after}"
+        );
+    }
+
+    #[test]
+    fn second_upsert_for_the_same_icao_hex_updates_the_metadata_row_rather_than_duplicating() {
+        let cache = SqliteCache::open_in_memory();
+        cache.upsert_metadata("4ca87c", &sample_metadata()).unwrap();
+
+        let mut updated = sample_metadata();
+        updated.registered_owner = Some("A Different Owner".to_string());
+        cache.upsert_metadata("4ca87c", &updated).unwrap();
+
+        let count: i64 = cache
+            .conn
+            .query_row("SELECT COUNT(*) FROM aircraft_metadata_cache", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            count, 1,
+            "should update the existing row, not insert a second one"
+        );
+
+        let (fetched, _) = cache.get_metadata("4ca87c").unwrap().unwrap();
+        assert_eq!(
+            fetched.registered_owner,
+            Some("A Different Owner".to_string())
+        );
+    }
+
+    #[test]
+    fn aircraft_metadata_cache_coexists_with_aircraft_cache_and_route_cache_in_the_same_database() {
+        let cache = SqliteCache::open_in_memory();
+        cache.upsert_aircraft(&sample_aircraft("abc123")).unwrap();
+        cache.upsert_route("UAL123", &sample_route()).unwrap();
+        cache.upsert_metadata("4ca87c", &sample_metadata()).unwrap();
+
+        assert!(cache.get_aircraft("abc123").unwrap().is_some());
+        assert!(cache.get_route("UAL123").unwrap().is_some());
+        assert!(cache.get_metadata("4ca87c").unwrap().is_some());
     }
 }
