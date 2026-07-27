@@ -10,6 +10,15 @@ use std::path::{Path, PathBuf};
 /// is actually rejected (see `Config::load`).
 pub const RADIUS_PRESETS_KM: [f64; 6] = [5.0, 10.0, 25.0, 50.0, 100.0, 200.0];
 
+/// Mile-native detection-radius presets shown when `Units::Imperial` is
+/// active (Story 8.4) -- a separate ladder from `RADIUS_PRESETS_KM`, not a
+/// direct unrounded km-to-mi conversion of it, so the displayed numbers stay
+/// round in miles the same way `RADIUS_PRESETS_KM`'s are round in km. This
+/// story's own disclosed default (FR5 only ever specified presets
+/// illustratively); each preset still commits the correct underlying
+/// `detection_radius_km` via `domain::mi_to_km`.
+pub const RADIUS_PRESETS_MI: [f64; 6] = [2.0, 5.0, 10.0, 20.0, 50.0, 100.0];
+
 /// No default is specified anywhere upstream (PRD/architecture); 50km is the
 /// middle preset and a reasonable glanceable-spotting default.
 const DEFAULT_RADIUS_KM: f64 = 50.0;

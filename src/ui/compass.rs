@@ -11,11 +11,14 @@
 //! mockup's own embedded comment self-flags the roster as an unconfirmed
 //! `ASSUMPTION`, not a spec requirement.
 
+use std::collections::HashMap;
+
 use eframe::egui;
 
-use crate::app::{self, AircraftWithPrediction, ObserverLocationState};
+use crate::app::{self, AircraftWithPrediction, ObserverLocationState, RankedAircraft};
 use crate::config::Units;
 use crate::domain;
+use crate::ports::{AircraftMetadata, Route};
 
 use super::main_list;
 use super::theme;
@@ -35,6 +38,25 @@ const SELECTED_MARKER_RADIUS_PX: f32 = 7.0;
 /// outside the region too (the same underlying cause, one fix).
 const MIN_ROSE_SIDE_PX: f32 = 200.0;
 
+/// Fully-zoomed-out zoom factor -- at this value the effective radius used
+/// by `marker_offset` equals the full configured `detection_radius_km`
+/// (Story 8.3 AC #1/#4: "no zoom out past 100%" and the default a view
+/// switch resets to).
+pub(super) const MIN_ZOOM: f32 = 1.0;
+/// Disclosed default -- no exact bound is specified anywhere. Chosen so the
+/// tightest zoom still shows a >=20% slice of the configured radius
+/// (`MIN_ZOOM / MAX_ZOOM == 0.2`), never a single unreadable point.
+const MAX_ZOOM: f32 = 5.0;
+/// Scroll-wheel zoom sensitivity -- disclosed default, chosen so a typical
+/// multi-notch scroll gesture moves zoom by roughly 0.25-0.5, not a single
+/// notch jumping straight from `MIN_ZOOM` to `MAX_ZOOM`.
+const ZOOM_SCROLL_SENSITIVITY: f32 = 0.005;
+/// Zoom step per `+`/`-` button click -- a round step distinct from the
+/// finer scroll sensitivity above, so the buttons remain usable without a
+/// scroll wheel (accessibility parity, since this app is mouse/keyboard
+/// driven per EXPERIENCE.md, not scroll-only).
+const ZOOM_BUTTON_STEP: f32 = 0.5;
+
 /// Renders the Compass View body inside `ui`. Same `Pending`/`Failed`/
 /// `Resolved` state handling as `main_list::render`, reusing its state
 /// renderers directly (`pub(super)` in `main_list.rs`) rather than
@@ -52,6 +74,9 @@ pub fn render(
     selected_icao_hex: Option<&str>,
     dimmed: bool,
     units: Units,
+    zoom: &mut f32,
+    top_routes: &HashMap<String, Route>,
+    resolved_metadata: &HashMap<String, AircraftMetadata>,
 ) -> Option<String> {
     let palette = theme::Palette::for_theme(dark_mode);
 
@@ -74,11 +99,24 @@ pub fn render(
         detection_radius_km,
     );
 
+    render_zoom_controls(ui, zoom);
+
     let side = rose_side(ui.available_width(), ui.available_height());
-    let (rose_rect, _response) =
+    let (rose_rect, rose_response) =
         ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
     let center = rose_rect.center();
     let rose_radius_px = side * ROSE_RADIUS_FRACTION;
+
+    // Story 8.3 AC #1: scroll-to-zoom, gated on hovering the rose itself so
+    // scrolling elsewhere on the Compass tab (nothing else is scrollable
+    // there today, but this keeps the behavior self-scoped) never changes
+    // zoom.
+    if rose_response.hovered() {
+        let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+        if scroll_y != 0.0 {
+            *zoom = apply_zoom_delta(*zoom, scroll_y * ZOOM_SCROLL_SENSITIVITY);
+        }
+    }
 
     render_rose_frame(ui, &palette, center, rose_radius_px);
 
@@ -90,17 +128,45 @@ pub fn render(
     let the_one_hex = main_list::the_one_icao_hex(&ranked, selected_icao_hex);
     let mut clicked_hex: Option<String> = None;
 
+    // Effective radius the zoom-adjusted mapping uses in place of the raw
+    // configured `detection_radius_km` (AC #1). The `.max` guards a
+    // divide-by-near-zero if `*zoom` were ever corrupted past `MAX_ZOOM` by
+    // a future bug -- not reachable via this function's own input clamping,
+    // purely defensive.
+    let effective_radius_km = (detection_radius_km / *zoom as f64).max(f64::EPSILON);
+
+    // Story 8.3 AC #2/#3: the persistent (non-hover) callsign label is
+    // capped to the top `app::FIDS_TOP_N` eligible commercial aircraft by
+    // Visibility Score -- computed once up front via the pure, directly
+    // testable `select_labeled_icao_hexes` (review patch: the cap logic
+    // was originally an inline running counter with only a panic-smoke
+    // test, which couldn't catch an off-by-one or wrong-comparator bug in
+    // the selection itself).
+    let labeled_hexes =
+        select_labeled_icao_hexes(&ranked, top_routes, resolved_metadata, app::FIDS_TOP_N);
+
     for entry in &ranked {
         let offset = marker_offset(
             entry.bearing_deg,
             entry.distance_km,
-            detection_radius_km,
+            effective_radius_km,
             rose_radius_px,
         );
         let marker_pos = center + offset;
         let is_the_one = entry.aircraft.icao_hex == the_one_hex;
         let (color, marker_radius) = marker_style(is_the_one, dimmed, &palette);
         ui.painter().circle_filled(marker_pos, marker_radius, color);
+
+        if labeled_hexes.contains(&entry.aircraft.icao_hex.as_str()) {
+            let label = entry.aircraft.callsign.as_deref().unwrap_or("—");
+            ui.painter().text(
+                marker_pos + egui::vec2(marker_radius + 4.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                label,
+                theme::font_id_data(),
+                palette.ink_secondary,
+            );
+        }
 
         // Same click-sensing pattern `main_list.rs`'s row loop already
         // established: a manually-computed interact rect, not a built-in
@@ -117,8 +183,11 @@ pub fn render(
             clicked_hex = Some(entry.aircraft.icao_hex.clone());
         }
         if marker_response.hovered() {
-            // AC #8: hover-only, not always-on, unlike the mockup's static
-            // illustration (see this file's module doc comment).
+            // AC #8 (Story 2.2): hover-only, not always-on, unlike the
+            // mockup's static illustration (see this file's module doc
+            // comment). Independent of and coexists with the persistent
+            // commercial-flight label above -- a labeled marker still shows
+            // this (now redundant but harmless) tooltip on hover.
             let label = format!(
                 "{} · {}",
                 entry.aircraft.callsign.as_deref().unwrap_or("—"),
@@ -137,6 +206,91 @@ pub fn render(
     clicked_hex
 }
 
+/// Renders the `-`/`+` zoom buttons and current zoom-factor readout above
+/// the rose (Story 8.3 AC #1) -- a usable-without-a-scroll-wheel
+/// alternative to `render`'s scroll-to-zoom handling, matching this app's
+/// mouse/keyboard-driven (not scroll-only) interaction model per
+/// EXPERIENCE.md.
+fn render_zoom_controls(ui: &mut egui::Ui, zoom: &mut f32) {
+    ui.horizontal(|ui| {
+        if ui.small_button("-").clicked() {
+            *zoom = apply_zoom_delta(*zoom, -ZOOM_BUTTON_STEP);
+        }
+        ui.label(format!("{zoom:.1}x"));
+        if ui.small_button("+").clicked() {
+            *zoom = apply_zoom_delta(*zoom, ZOOM_BUTTON_STEP);
+        }
+    });
+}
+
+/// Applies a zoom delta (positive zooms in, negative zooms out) and clamps
+/// to `[MIN_ZOOM, MAX_ZOOM]` -- extracted so both the scroll-wheel and
+/// button call sites share one tested clamp expression rather than
+/// duplicating it (same "extract for testability" precedent this project
+/// already established, e.g. Story 2.2's `marker_style`).
+fn apply_zoom_delta(zoom: f32, delta: f32) -> f32 {
+    (zoom + delta).clamp(MIN_ZOOM, MAX_ZOOM)
+}
+
+/// Whether `entry` is eligible for a persistent (non-hover) callsign label
+/// (Story 8.3 AC #2): either its callsign has the shape of a typical
+/// airline flight callsign, or it already has a resolved `Route`/
+/// `AircraftMetadata` from this app's existing Stories 6.2/7.2/7.3
+/// resolution. Eligibility is advisory -- it only feeds `render`'s label
+/// cap, so a false positive here has no effect beyond a slightly different
+/// set of markers getting labeled.
+fn is_eligible_commercial_label(
+    entry: &RankedAircraft,
+    top_routes: &HashMap<String, Route>,
+    resolved_metadata: &HashMap<String, AircraftMetadata>,
+) -> bool {
+    entry
+        .aircraft
+        .callsign
+        .as_deref()
+        .is_some_and(is_commercial_callsign)
+        || top_routes.contains_key(&entry.aircraft.icao_hex)
+        || resolved_metadata.contains_key(&entry.aircraft.icao_hex)
+}
+
+/// Selects the `icao_hex`es of the top `cap` eligible-for-a-persistent-label
+/// aircraft in `ranked` (Story 8.3 AC #2/#3) -- extracted as a pure function
+/// (review patch) so the cap-selection logic itself is directly assertable,
+/// not just "doesn't panic": `ranked` is assumed already sorted descending
+/// by Visibility Score (`app::ranked_aircraft`'s existing contract), so a
+/// single `filter`+`take` over that order selects exactly the top `cap`
+/// eligible entries without a second sort.
+fn select_labeled_icao_hexes<'a>(
+    ranked: &'a [RankedAircraft],
+    top_routes: &HashMap<String, Route>,
+    resolved_metadata: &HashMap<String, AircraftMetadata>,
+    cap: usize,
+) -> Vec<&'a str> {
+    ranked
+        .iter()
+        .filter(|entry| is_eligible_commercial_label(entry, top_routes, resolved_metadata))
+        .take(cap)
+        .map(|entry| entry.aircraft.icao_hex.as_str())
+        .collect()
+}
+
+/// Heuristic on callsign *shape*, not a real ICAO-airline-code lookup: 3
+/// uppercase ASCII letters followed by 1-4 ASCII digits (e.g. `UAL123`),
+/// matching real commercial callsigns already seen in this codebase's own
+/// test fixtures (`"UAL123"`, `src/adapters/cache/sqlite.rs`), and
+/// distinct from a GA tail-number callsign (`"N54321"` -- 1 letter + 5
+/// digits, `src/adapters/providers/opensky.rs`), which this correctly
+/// rejects. A novel/unlisted 3-letter prefix still passes -- fine, since
+/// eligibility here is advisory (see `is_eligible_commercial_label`).
+fn is_commercial_callsign(callsign: &str) -> bool {
+    let bytes = callsign.as_bytes();
+    if bytes.len() < 4 || bytes.len() > 7 {
+        return false;
+    }
+    let (letters, digits) = bytes.split_at(3);
+    letters.iter().all(u8::is_ascii_uppercase) && digits.iter().all(u8::is_ascii_digit)
+}
+
 /// The allocated square drawing region's side length: the smaller of the
 /// two available dimensions, floored at `MIN_ROSE_SIDE_PX` so a shrunk
 /// `CentralPanel` can't collapse the rose toward a single point.
@@ -150,13 +304,19 @@ fn rose_side(available_width: f32, available_height: f32) -> f32 {
 /// `ROW_HEIGHT`/animation-offset math already occupies. Standard
 /// screen-space compass convention: 0deg/North is up (negative y, since
 /// egui's y axis points down), 90deg/East is +x.
+///
+/// `effective_radius_km` is the zoom-adjusted radius (Story 8.3 AC #1) --
+/// `detection_radius_km / zoom` at the caller, not `detection_radius_km`
+/// itself -- kept as a plain parameter so this function stays a pure,
+/// easily-testable radius-to-fraction mapper regardless of where the
+/// division happens.
 fn marker_offset(
     bearing_deg: f64,
     distance_km: f64,
-    detection_radius_km: f64,
+    effective_radius_km: f64,
     rose_radius_px: f32,
 ) -> egui::Vec2 {
-    let distance_fraction = (distance_km / detection_radius_km).clamp(0.0, 1.0) as f32;
+    let distance_fraction = (distance_km / effective_radius_km).clamp(0.0, 1.0) as f32;
     let angle_rad = bearing_deg.to_radians();
     rose_radius_px * distance_fraction * egui::vec2(angle_rad.sin() as f32, -angle_rad.cos() as f32)
 }
@@ -368,9 +528,185 @@ mod tests {
         assert!((offset.length() - 100.0).abs() < 0.001, "got {offset:?}");
     }
 
+    #[test]
+    fn marker_offset_responds_to_a_smaller_effective_radius_from_zoom() {
+        // A marker at 60% of `detection_radius_km` (30km of 50km) would sit
+        // *inside* the rose at zoom 1.0, but with the effective radius
+        // halved (as at zoom == 2.0, `detection_radius_km / zoom == 25.0`),
+        // it's now beyond the effective radius and clamps to the rose's
+        // full edge -- proving the mapping actually responds to a smaller
+        // effective radius, not just passing `detection_radius_km` through
+        // unchanged.
+        let effective_radius_km = 25.0; // detection_radius_km(50.0) / zoom(2.0)
+        let offset = marker_offset(90.0, 30.0, effective_radius_km, 100.0);
+        assert!((offset.length() - 100.0).abs() < 0.001, "got {offset:?}");
+    }
+
+    #[test]
+    fn apply_zoom_delta_clamps_to_min_and_max() {
+        assert_eq!(apply_zoom_delta(MIN_ZOOM, -10.0), MIN_ZOOM);
+        assert_eq!(apply_zoom_delta(MAX_ZOOM, 10.0), MAX_ZOOM);
+        assert_eq!(apply_zoom_delta(1.0, 0.5), 1.5);
+    }
+
+    #[test]
+    fn is_commercial_callsign_accepts_typical_airline_shapes() {
+        assert!(is_commercial_callsign("UAL123"));
+        assert!(is_commercial_callsign("DAL45"));
+        assert!(is_commercial_callsign("BAW9"));
+    }
+
+    #[test]
+    fn is_commercial_callsign_rejects_non_airline_shapes() {
+        assert!(!is_commercial_callsign("N54321")); // GA tail number
+        assert!(!is_commercial_callsign("")); // empty
+        assert!(!is_commercial_callsign("UAL")); // no digits
+        assert!(!is_commercial_callsign("UA123")); // 2-letter prefix
+        assert!(!is_commercial_callsign("UAL12345")); // too many digits
+        assert!(!is_commercial_callsign("ual123")); // lowercase
+    }
+
+    fn sample_ranked_with_callsign(icao_hex: &str, callsign: Option<&str>) -> RankedAircraft {
+        let mut ranked = sample_ranked(icao_hex, 0.0, 10.0);
+        ranked.aircraft.callsign = callsign.map(str::to_string);
+        ranked
+    }
+
+    #[test]
+    fn is_eligible_commercial_label_true_for_commercial_shaped_callsign() {
+        let entry = sample_ranked_with_callsign("abc123", Some("UAL123"));
+        assert!(is_eligible_commercial_label(
+            &entry,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
+    }
+
+    #[test]
+    fn is_eligible_commercial_label_false_for_ga_tail_number_with_no_resolution() {
+        let entry = sample_ranked_with_callsign("abc123", Some("N54321"));
+        assert!(!is_eligible_commercial_label(
+            &entry,
+            &HashMap::new(),
+            &HashMap::new()
+        ));
+    }
+
+    #[test]
+    fn is_eligible_commercial_label_true_when_route_is_resolved_despite_non_commercial_callsign() {
+        let entry = sample_ranked_with_callsign("abc123", Some("N54321"));
+        let mut top_routes = HashMap::new();
+        top_routes.insert("abc123".to_string(), sample_route());
+        assert!(is_eligible_commercial_label(
+            &entry,
+            &top_routes,
+            &HashMap::new()
+        ));
+    }
+
+    #[test]
+    fn is_eligible_commercial_label_true_when_metadata_is_resolved_despite_no_callsign() {
+        let entry = sample_ranked_with_callsign("abc123", None);
+        let mut resolved_metadata = HashMap::new();
+        resolved_metadata.insert("abc123".to_string(), sample_metadata());
+        assert!(is_eligible_commercial_label(
+            &entry,
+            &HashMap::new(),
+            &resolved_metadata
+        ));
+    }
+
+    #[test]
+    fn select_labeled_icao_hexes_caps_at_the_limit_in_ranked_order() {
+        // `app::FIDS_TOP_N` + 2 eligible entries, all commercial-shaped --
+        // more than the cap, mirroring `render`'s own already-sorted-by-
+        // Visibility-Score `ranked` contract.
+        let ranked: Vec<RankedAircraft> = (0..(app::FIDS_TOP_N + 2))
+            .map(|i| sample_ranked_with_callsign(&format!("hex{i}"), Some(&format!("UAL{i}"))))
+            .collect();
+
+        let selected =
+            select_labeled_icao_hexes(&ranked, &HashMap::new(), &HashMap::new(), app::FIDS_TOP_N);
+
+        assert_eq!(selected.len(), app::FIDS_TOP_N);
+        let expected: Vec<String> = (0..app::FIDS_TOP_N).map(|i| format!("hex{i}")).collect();
+        assert_eq!(
+            selected,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn select_labeled_icao_hexes_skips_ineligible_entries_without_consuming_the_cap() {
+        let ranked = vec![
+            sample_ranked_with_callsign("ga_aircraft", Some("N54321")), // ineligible
+            sample_ranked_with_callsign("commercial", Some("UAL123")),  // eligible
+        ];
+
+        let selected =
+            select_labeled_icao_hexes(&ranked, &HashMap::new(), &HashMap::new(), app::FIDS_TOP_N);
+
+        assert_eq!(selected, vec!["commercial"]);
+    }
+
+    #[test]
+    fn select_labeled_icao_hexes_returns_empty_when_nothing_is_eligible() {
+        let ranked = vec![sample_ranked_with_callsign("ga_aircraft", Some("N54321"))];
+
+        let selected =
+            select_labeled_icao_hexes(&ranked, &HashMap::new(), &HashMap::new(), app::FIDS_TOP_N);
+
+        assert!(selected.is_empty());
+    }
+
+    fn sample_route() -> Route {
+        Route {
+            origin_icao: "PANC".to_string(),
+            origin_iata: Some("ANC".to_string()),
+            origin_name: "Ted Stevens Anchorage International Airport".to_string(),
+            destination_icao: "KORD".to_string(),
+            destination_iata: Some("ORD".to_string()),
+            destination_name: "Chicago O'Hare International Airport".to_string(),
+            airline_name: Some("United Airlines".to_string()),
+            airline_iata: Some("UA".to_string()),
+            airline_icao: Some("UAL".to_string()),
+        }
+    }
+
+    fn sample_metadata() -> AircraftMetadata {
+        AircraftMetadata {
+            registration: "N12345".to_string(),
+            type_description: Some("A330 202".to_string()),
+            icao_type: Some("A332".to_string()),
+            manufacturer: Some("Airbus".to_string()),
+            registered_owner: Some("Sample Airlines".to_string()),
+            photo_url: None,
+        }
+    }
+
     // `the_one_icao_hex` itself is defined and tested in `main_list.rs`
     // (Story 2.2 review: moved there so Main List's own callout and this
     // module's marker coloring share one resolution, not two copies).
+
+    /// Replicates `render`'s pre-rose layout (the zoom controls row, then
+    /// the square rose allocation) without running the rest of `render`, so
+    /// tests can compute the exact on-screen rose center/radius for a given
+    /// `Context` instead of relying on a magic hardcoded pixel position --
+    /// the zoom controls row (Story 8.3) consumes some vertical space above
+    /// the rose, shifting its position by an amount that depends on font
+    /// metrics, not a value this test module should hardcode.
+    fn measure_rose_geometry(ctx: &egui::Context) -> (egui::Pos2, f32) {
+        let mut geometry = (egui::Pos2::ZERO, 0.0_f32);
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut zoom = MIN_ZOOM;
+            render_zoom_controls(ui, &mut zoom);
+            let side = rose_side(ui.available_width(), ui.available_height());
+            let (rose_rect, _) =
+                ui.allocate_exact_size(egui::vec2(side, side), egui::Sense::hover());
+            geometry = (rose_rect.center(), side * ROSE_RADIUS_FRACTION);
+        });
+        geometry
+    }
 
     /// Runs `render` across three synthetic frames on the same `Context` --
     /// hover, press, release -- mirroring `main_list.rs`'s own
@@ -383,6 +719,10 @@ mod tests {
         snapshot: &[AircraftWithPrediction],
         observer_location: &ObserverLocationState,
     ) -> Option<String> {
+        let mut zoom = MIN_ZOOM;
+        let top_routes = HashMap::new();
+        let resolved_metadata = HashMap::new();
+
         let hover = egui::RawInput {
             events: vec![egui::Event::PointerMoved(pos)],
             ..Default::default()
@@ -397,6 +737,9 @@ mod tests {
                 None,
                 false,
                 Units::Imperial,
+                &mut zoom,
+                &top_routes,
+                &resolved_metadata,
             );
         });
 
@@ -419,6 +762,9 @@ mod tests {
                 None,
                 false,
                 Units::Imperial,
+                &mut zoom,
+                &top_routes,
+                &resolved_metadata,
             );
         });
 
@@ -442,6 +788,9 @@ mod tests {
                 None,
                 false,
                 Units::Imperial,
+                &mut zoom,
+                &top_routes,
+                &resolved_metadata,
             );
         });
         clicked_hex
@@ -454,18 +803,17 @@ mod tests {
             longitude: 0.0,
             altitude_m: None,
         });
-        // ~25km due north of the observer -- roughly half of the 50km
-        // detection radius used below, matching the marker position
-        // empirically measured for this exact test setup: root `Ui` in a
-        // fresh `egui::Context::default()` test harness allocates a
-        // 10000x10000 region (egui's own test-default size), so a single
-        // marker at bearing 0deg/half-radius lands at the region's center
-        // plus (0, -2000).
+        // ~25km due north of the observer -- half of the 50km detection
+        // radius used below (zoom starts at `MIN_ZOOM`, so effective radius
+        // == detection radius).
         let snapshot = vec![entry(sample_aircraft("abc123", 0.225, 0.0))];
-        let click_pos = egui::pos2(5000.0, 3000.0);
 
         let ctx = egui::Context::default();
         ctx.set_fonts(egui::FontDefinitions::empty());
+
+        let (center, rose_radius_px) = measure_rose_geometry(&ctx);
+        let offset = marker_offset(0.0, 25.0, 50.0, rose_radius_px);
+        let click_pos = center + offset;
 
         let clicked_hex = simulate_marker_click(&ctx, click_pos, &snapshot, &resolved);
         assert_eq!(clicked_hex.as_deref(), Some("abc123"));
@@ -479,11 +827,15 @@ mod tests {
             altitude_m: None,
         });
         let snapshot = vec![entry(sample_aircraft("abc123", 0.225, 0.0))];
-        // Nowhere near the one marker at (5000, 3000).
-        let click_pos = egui::pos2(9000.0, 9000.0);
 
         let ctx = egui::Context::default();
         ctx.set_fonts(egui::FontDefinitions::empty());
+
+        // Nowhere near the one marker (which sits above/left of center per
+        // `clicking_a_marker_returns_its_icao_hex`) -- the far bottom-right
+        // corner of the default 10000x10000 test-harness region is never
+        // reachable by any marker at any zoom level.
+        let click_pos = egui::pos2(9000.0, 9000.0);
 
         let clicked_hex = simulate_marker_click(&ctx, click_pos, &snapshot, &resolved);
         assert_eq!(clicked_hex, None);
@@ -506,6 +858,7 @@ mod tests {
         ];
 
         for (snapshot, state) in cases {
+            let mut zoom = MIN_ZOOM;
             egui::__run_test_ui(|ui| {
                 render(
                     ui,
@@ -516,6 +869,9 @@ mod tests {
                     None,
                     false,
                     Units::Imperial,
+                    &mut zoom,
+                    &HashMap::new(),
+                    &HashMap::new(),
                 );
             });
         }
@@ -529,6 +885,7 @@ mod tests {
             altitude_m: None,
         });
         let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
+        let mut zoom = MIN_ZOOM;
 
         egui::__run_test_ui(|ui| {
             render(
@@ -540,7 +897,75 @@ mod tests {
                 None,
                 true,
                 Units::Imperial,
+                &mut zoom,
+                &HashMap::new(),
+                &HashMap::new(),
             );
         });
+    }
+
+    #[test]
+    fn render_does_not_panic_with_more_eligible_commercial_aircraft_than_the_label_cap() {
+        let resolved = ObserverLocationState::Resolved(Location {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_m: None,
+        });
+        // `app::FIDS_TOP_N` + 2 commercial-shaped-callsign aircraft, all
+        // eligible for a label -- more than the cap, exercising Story 8.3
+        // AC #3's "only the capped subset gets a label" path.
+        let snapshot: Vec<AircraftWithPrediction> = (0..(app::FIDS_TOP_N + 2))
+            .map(|i| {
+                let mut aircraft =
+                    sample_aircraft(&format!("hex{i}"), 0.01 * (i as f64 + 1.0), 0.0);
+                aircraft.callsign = Some(format!("UAL{i}"));
+                entry(aircraft)
+            })
+            .collect();
+        let mut zoom = MIN_ZOOM;
+
+        egui::__run_test_ui(|ui| {
+            render(
+                ui,
+                true,
+                &snapshot,
+                &resolved,
+                50.0,
+                None,
+                false,
+                Units::Imperial,
+                &mut zoom,
+                &HashMap::new(),
+                &HashMap::new(),
+            );
+        });
+    }
+
+    #[test]
+    fn render_does_not_panic_across_the_zoom_range() {
+        let resolved = ObserverLocationState::Resolved(Location {
+            latitude: 0.0,
+            longitude: 0.0,
+            altitude_m: None,
+        });
+        let snapshot = vec![entry(sample_aircraft("abc123", 0.05, 0.0))];
+
+        for mut zoom in [MIN_ZOOM, (MIN_ZOOM + MAX_ZOOM) / 2.0, MAX_ZOOM] {
+            egui::__run_test_ui(|ui| {
+                render(
+                    ui,
+                    true,
+                    &snapshot,
+                    &resolved,
+                    50.0,
+                    None,
+                    false,
+                    Units::Imperial,
+                    &mut zoom,
+                    &HashMap::new(),
+                    &HashMap::new(),
+                );
+            });
+        }
     }
 }

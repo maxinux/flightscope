@@ -132,6 +132,12 @@ pub struct FlightScopeApp {
     /// When `fids_rotation_index` last advanced (Story 7.4) -- paired with
     /// `fids_rotation_index` above, same ephemeral UI-local exemption.
     fids_last_rotation: std::time::Instant,
+    /// Compass View's zoom factor (Story 8.3) -- ephemeral UI-local
+    /// presentation state, same AD-2 exemption as `current_view`/
+    /// `fids_rotation_index`; never persisted to `Config`/`app/`. Resets to
+    /// `compass::MIN_ZOOM` on entry into the Compass tab, mirroring the
+    /// existing `fids_rotation_index` reset-on-tab-entry precedent below.
+    compass_zoom: f32,
 }
 
 impl Default for FlightScopeApp {
@@ -151,6 +157,7 @@ impl Default for FlightScopeApp {
             current_view: View::MainList,
             fids_rotation_index: 0,
             fids_last_rotation: std::time::Instant::now(),
+            compass_zoom: compass::MIN_ZOOM,
         }
     }
 }
@@ -184,6 +191,7 @@ impl FlightScopeApp {
             current_view: View::MainList,
             fids_rotation_index: 0,
             fids_last_rotation: std::time::Instant::now(),
+            compass_zoom: compass::MIN_ZOOM,
         }
     }
 
@@ -223,6 +231,14 @@ impl eframe::App for FlightScopeApp {
                     if view == View::Fids && self.current_view != View::Fids {
                         self.fids_rotation_index = 0;
                         self.fids_last_rotation = std::time::Instant::now();
+                    }
+                    // Story 8.3 AC #4: zoom resets to the default
+                    // fully-zoomed-out view on entry into Compass, mirroring
+                    // the `fids_rotation_index` reset above -- detected on
+                    // the transition into the tab, not every frame spent on
+                    // it (which would make the zoom control itself unusable).
+                    if view == View::Compass && self.current_view != View::Compass {
+                        self.compass_zoom = compass::MIN_ZOOM;
                     }
                     self.current_view = view;
                 }
@@ -493,6 +509,9 @@ impl eframe::App for FlightScopeApp {
                         self.selected_icao_hex.as_deref(),
                         dimmed,
                         self.config.units,
+                        &mut self.compass_zoom,
+                        &top_routes,
+                        &resolved_metadata,
                     )
                 }
                 View::Fids => {

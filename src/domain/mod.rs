@@ -460,6 +460,17 @@ pub fn km_to_mi(km: f64) -> f64 {
     km * 0.621371
 }
 
+/// Converts statute miles to kilometers -- the inverse of `km_to_mi`, needed
+/// by `ui/settings.rs`'s Detection Radius rows (Story 8.4):
+/// `Config.detection_radius_km` is stored in km regardless of the `Units`
+/// setting, so committing a mile-native preset or a mile-entered custom
+/// value under Imperial needs this direction too, same "always stored in
+/// one unit, converted only for display/edit" pattern `m_to_ft` already
+/// established for altitude.
+pub fn mi_to_km(mi: f64) -> f64 {
+    mi / 0.621371
+}
+
 /// Converts feet to meters (Epic 4, Story 4.1's Metric units display) -- 1
 /// ft = 0.3048 m exactly (the international foot definition). Altitude is
 /// stored internally in feet (`NormalizedAircraft.altitude_ft`), so Metric
@@ -1020,6 +1031,20 @@ mod tests {
         assert!((km_to_mi(1.0) - 0.621371).abs() < 1e-9);
         assert!((km_to_mi(0.0) - 0.0).abs() < 1e-9);
         assert!((km_to_mi(100.0) - 62.1371).abs() < 1e-9);
+    }
+
+    #[test]
+    fn mi_to_km_converts_known_values() {
+        assert!((mi_to_km(0.621371) - 1.0).abs() < 1e-9);
+        assert!((mi_to_km(0.0) - 0.0).abs() < 1e-9);
+        assert!((mi_to_km(62.1371) - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mi_to_km_and_km_to_mi_round_trip() {
+        for km in [0.0, 5.0, 25.0, 100.0, 200.0] {
+            assert!((mi_to_km(km_to_mi(km)) - km).abs() < 1e-6);
+        }
     }
 
     #[test]

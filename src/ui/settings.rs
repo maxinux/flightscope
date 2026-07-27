@@ -159,51 +159,93 @@ pub fn render(
             );
             let radius_err_id = ui.id().with("settings_radius_err");
             ui.horizontal(|ui| {
-                for preset in config::RADIUS_PRESETS_KM {
-                    let selected = radius_preset_selected(current.detection_radius_km, preset);
-                    let text =
-                        egui::RichText::new(format!("{preset:.0} km")).font(theme::font_id_ui());
-                    let button = egui::Button::new(text).fill(if selected {
-                        palette.surface_overlay
-                    } else {
-                        palette.surface_raised
-                    });
-                    if ui.add(button).clicked() && result.is_none() {
-                        let mut updated = current.clone();
-                        updated.detection_radius_km = preset;
-                        result = Some(updated);
-                        // Review patch: a preset commit bypasses
-                        // `numeric_row`'s own error-clearing -- without
-                        // this, a stale "Custom radius" error from an
-                        // earlier invalid typed value would keep rendering
-                        // under an already-valid, already-committed field.
-                        ui.ctx()
-                            .data_mut(|d| d.remove_temp::<String>(radius_err_id));
+                // Story 8.4 AC #1/#2: Metric keeps today's km ladder
+                // unchanged; Imperial shows a separate mile-native ladder,
+                // each preset still committing the correct underlying
+                // `detection_radius_km` via `domain::mi_to_km`.
+                match current.units {
+                    Units::Metric => {
+                        for preset in config::RADIUS_PRESETS_KM {
+                            let preset_km = radius_km_for_preset(preset, current.units);
+                            let selected =
+                                radius_preset_selected(current.detection_radius_km, preset_km);
+                            let text = egui::RichText::new(format!("{preset:.0} km"))
+                                .font(theme::font_id_ui());
+                            let button = egui::Button::new(text).fill(if selected {
+                                palette.surface_overlay
+                            } else {
+                                palette.surface_raised
+                            });
+                            if ui.add(button).clicked() && result.is_none() {
+                                let mut updated = current.clone();
+                                updated.detection_radius_km = preset_km;
+                                result = Some(updated);
+                                // Review patch: a preset commit bypasses
+                                // `numeric_row`'s own error-clearing --
+                                // without this, a stale "Custom radius"
+                                // error from an earlier invalid typed value
+                                // would keep rendering under an
+                                // already-valid, already-committed field.
+                                ui.ctx()
+                                    .data_mut(|d| d.remove_temp::<String>(radius_err_id));
+                            }
+                        }
+                    }
+                    Units::Imperial => {
+                        for preset in config::RADIUS_PRESETS_MI {
+                            let preset_km = radius_km_for_preset(preset, current.units);
+                            let selected =
+                                radius_preset_selected(current.detection_radius_km, preset_km);
+                            let text = egui::RichText::new(format!("{preset:.0} mi"))
+                                .font(theme::font_id_ui());
+                            let button = egui::Button::new(text).fill(if selected {
+                                palette.surface_overlay
+                            } else {
+                                palette.surface_raised
+                            });
+                            if ui.add(button).clicked() && result.is_none() {
+                                let mut updated = current.clone();
+                                updated.detection_radius_km = preset_km;
+                                result = Some(updated);
+                                // Review patch: a preset commit bypasses
+                                // `numeric_row`'s own error-clearing -- same
+                                // reasoning as the Metric branch above, this
+                                // just applies it to the mile ladder too.
+                                ui.ctx()
+                                    .data_mut(|d| d.remove_temp::<String>(radius_err_id));
+                            }
+                        }
                     }
                 }
             });
-            let mut radius = current.detection_radius_km;
+            let (radius_label, mut radius_display) =
+                radius_label_and_display(current.detection_radius_km, current.units);
             if numeric_row(
                 ui,
                 &palette,
-                "Custom radius (km)",
+                radius_label,
                 radius_err_id,
-                &mut radius,
+                &mut radius_display,
                 1.0,
                 validate_radius,
             ) && result.is_none()
             {
                 let mut updated = current.clone();
-                updated.detection_radius_km = radius;
+                let committed_radius_km = match current.units {
+                    Units::Imperial => domain::mi_to_km(radius_display),
+                    Units::Metric => radius_display,
+                };
+                updated.detection_radius_km = committed_radius_km;
                 result = Some(updated);
             }
 
             let refresh_err_id = ui.id().with("settings_refresh_err");
             let mut refresh_interval = current.refresh_interval_s;
+            let refresh_label = refresh_interval_label(current.provider);
             if numeric_row(
                 ui,
                 &palette,
-                "Refresh Interval (s)",
+                &refresh_label,
                 refresh_err_id,
                 &mut refresh_interval,
                 1.0,
@@ -473,6 +515,58 @@ fn altitude_label_and_display(altitude_m: f64, units: Units) -> (&'static str, f
     }
 }
 
+/// The Settings custom-radius row's label and displayed value for the
+/// current units toggle (Story 8.4, extracted for testability -- same
+/// precedent `altitude_label_and_display` already established).
+/// `Config.detection_radius_km` is always stored in km; Imperial converts it
+/// to miles for display (matching the preset row's own mile ladder),
+/// Metric shows it as-is.
+fn radius_label_and_display(detection_radius_km: f64, units: Units) -> (&'static str, f64) {
+    match units {
+        Units::Imperial => ("Custom radius (mi)", domain::km_to_mi(detection_radius_km)),
+        Units::Metric => ("Custom radius (km)", detection_radius_km),
+    }
+}
+
+/// The `detection_radius_km` a preset-button click should commit, given the
+/// preset's own raw display value (km under Metric, mi under Imperial) and
+/// the currently active `Units` (review patch: extracted so both of
+/// `render`'s preset-loop branches share one tested conversion instead of
+/// duplicating `domain::mi_to_km(preset)` inline in one branch and a bare
+/// `preset` in the other -- a wrong-branch/dropped-conversion regression is
+/// now caught by a direct unit test rather than resting only on
+/// `mi_to_km`/`radius_preset_selected` being individually correct in
+/// isolation).
+fn radius_km_for_preset(preset: f64, units: Units) -> f64 {
+    match units {
+        Units::Imperial => domain::mi_to_km(preset),
+        Units::Metric => preset,
+    }
+}
+
+/// The Refresh Interval row's label, including the currently-active
+/// provider-specific valid range (Story 8.5, extracted for testability --
+/// same precedent every other Settings row's label helper already
+/// established). Unlike Altitude/Radius (open-ended sanity checks only),
+/// Refresh Interval's `validate_refresh_interval` enforces a narrow bounded
+/// range that differs per `Provider` -- a rejected out-of-range edit
+/// visually "reverts" the field exactly like any other row's rejected edit
+/// (expected, existing `numeric_row` behavior, confirmed unchanged by
+/// reading its commit-detection logic and the pinned `egui-0.34.3`
+/// `DragValue` source in full during this story's investigation -- no
+/// commit-path defect was found). What's unique to this field is that its
+/// valid range is easy to violate without noticing, and the accompanying
+/// error text is small and easy to miss in a fast type-and-click-away
+/// interaction -- a persistent range hint in the label itself, always
+/// visible (not just after a rejected edit), addresses that directly.
+fn refresh_interval_label(provider: Provider) -> String {
+    format!(
+        "Refresh Interval (s) [{:.0}\u{2013}{:.0}]",
+        config::min_refresh_interval_s(provider),
+        config::MAX_REFRESH_INTERVAL_S
+    )
+}
+
 fn validate_latitude(latitude: f64) -> Result<(), &'static str> {
     if latitude.is_finite() && (-90.0..=90.0).contains(&latitude) {
         Ok(())
@@ -549,6 +643,38 @@ fn corrected_refresh_interval_for_provider(current_interval: f64, new_provider: 
 mod tests {
     use super::*;
 
+    // Story 8.5 review patch: a genuine multi-frame synthetic
+    // click-to-focus/type/blur harness against `numeric_row` (and a raw
+    // `egui::DragValue`) was built and run here during this story's
+    // review-response pass -- not just reasoned about, per the gap code
+    // review flagged in the original dev pass. It successfully drove a
+    // committed value change for a *plain* `DragValue` in isolation
+    // (typing "45" over an initial 900.0 produced a real committed 45.0),
+    // but could not reliably do the same through `numeric_row`'s own
+    // wrapping, for EITHER Refresh Interval or the known-working Altitude
+    // row -- both failed identically, confirming this is a synthetic-input
+    // technique limitation, not a Refresh-Interval-specific defect.
+    //
+    // Root cause, precisely: `egui-0.34.3`'s `DragValue` (`drag_value.rs`
+    // lines 549-561) only re-parses and commits its buffered edit text when
+    // `ui.memory(|mem| mem.lost_focus(id))` is true, which is computed from
+    // a per-frame `id_previous_frame` snapshot taken once at each frame's
+    // start. When a synthetic "click elsewhere to blur" is driven via a
+    // separate `ctx.run_ui` call, the focus-surrender itself happens
+    // *during* that same frame's own widget processing (mid-frame, via
+    // `Context`'s generic "clicked outside the focused widget" handling in
+    // `context.rs`), which is *after* this widget's own `lost_focus` check
+    // already ran for that frame, and by the *next* simulated frame the
+    // snapshot has already moved past `Some(id)` -- so no frame in a
+    // `ctx.run_ui`-per-input-batch harness ever observes the exact
+    // (had-focus-last-frame AND lost-focus-now) window `DragValue` itself
+    // requires. This is a structural gap between how a real interactive
+    // session's frame boundaries align with focus transitions and how
+    // `ctx.run_ui` batches synthetic input, not a bug in `numeric_row` or
+    // this app's code. Per this story's own Subtask 1.5, this result is
+    // treated as confirming the epic's own predicted test-harness
+    // limitation; the static analysis in this file's `refresh_interval_label`
+    // doc comment is the actual basis for this story's shipped fix.
     #[test]
     fn validate_latitude_accepts_range_boundaries_and_rejects_outside() {
         assert!(validate_latitude(-90.0).is_ok());
@@ -681,6 +807,105 @@ mod tests {
     }
 
     #[test]
+    fn radius_label_and_display_converts_only_under_imperial() {
+        let (label, value) = radius_label_and_display(50.0, Units::Metric);
+        assert_eq!(label, "Custom radius (km)");
+        assert!((value - 50.0).abs() < 1e-9);
+
+        let (label, value) = radius_label_and_display(50.0, Units::Imperial);
+        assert_eq!(label, "Custom radius (mi)");
+        assert!((value - domain::km_to_mi(50.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn radius_label_and_display_round_trips_through_a_units_switch_without_drift() {
+        // Story 8.4 AC #4: a units toggle alone must never change the
+        // stored `detection_radius_km` -- proven here by converting the
+        // Imperial-displayed value back via `domain::mi_to_km` and
+        // confirming it reproduces the original non-preset value.
+        let original_radius_km = 37.5;
+        let (_, imperial_display) = radius_label_and_display(original_radius_km, Units::Imperial);
+        let round_tripped_km = domain::mi_to_km(imperial_display);
+        assert!((round_tripped_km - original_radius_km).abs() < 1e-6);
+    }
+
+    #[test]
+    fn radius_km_for_preset_converts_only_under_imperial() {
+        assert_eq!(radius_km_for_preset(50.0, Units::Metric), 50.0);
+        assert!(
+            (radius_km_for_preset(20.0, Units::Imperial) - domain::mi_to_km(20.0)).abs() < 1e-9
+        );
+    }
+
+    #[test]
+    fn radius_km_for_preset_does_not_confuse_a_mile_value_with_an_equal_km_value() {
+        // Guards the exact regression flagged in review: `render`'s
+        // Imperial preset loop committing the raw mile number as if it
+        // were already km. 20mi is independently known to be ~32.19km.
+        let committed = radius_km_for_preset(20.0, Units::Imperial);
+        assert!((committed - 20.0).abs() > 1.0, "20mi must not equal 20km");
+        assert!((committed - 32.1869).abs() < 1e-3, "got {committed}");
+    }
+
+    #[test]
+    fn a_mile_preset_commits_the_correctly_converted_km_value() {
+        // Story 8.4 AC #1: clicking a mile preset must commit
+        // `domain::mi_to_km(preset)`, not the raw mile number as if it were
+        // already km.
+        let preset_mi = 20.0;
+        let committed_km = domain::mi_to_km(preset_mi);
+        assert!((committed_km - 20.0).abs() > 1.0, "sanity: mi != km here");
+        assert!(radius_preset_selected(committed_km, committed_km));
+        assert!(!radius_preset_selected(20.0, committed_km));
+    }
+
+    #[test]
+    fn refresh_interval_label_shows_the_correct_range_per_provider() {
+        assert_eq!(
+            refresh_interval_label(Provider::AdsbExchange),
+            "Refresh Interval (s) [300\u{2013}3600]"
+        );
+        assert_eq!(
+            refresh_interval_label(Provider::OpenSky),
+            "Refresh Interval (s) [600\u{2013}3600]"
+        );
+    }
+
+    #[test]
+    fn refresh_interval_label_and_the_validation_error_message_agree_on_the_range() {
+        // Review patch: `refresh_interval_label` and
+        // `validate_refresh_interval`'s error strings are two independently
+        // maintained representations of the same provider-specific range
+        // (the latter can't share the former's formatting code directly --
+        // `numeric_row`'s `validate` closure contract returns `&'static
+        // str`, not an owned `String`). Nothing enforces they stay in sync;
+        // this test is the guard -- if a future change to
+        // `min_refresh_interval_s`/`MAX_REFRESH_INTERVAL_S` updates one
+        // representation and not the other, this fails.
+        for provider in [Provider::AdsbExchange, Provider::OpenSky] {
+            let label = refresh_interval_label(provider);
+            let min = config::min_refresh_interval_s(provider);
+            let max = config::MAX_REFRESH_INTERVAL_S;
+            assert!(
+                label.contains(&format!("{min:.0}")),
+                "label {label:?} should contain the {provider:?} floor {min:.0}"
+            );
+            assert!(
+                label.contains(&format!("{max:.0}")),
+                "label {label:?} should contain the shared ceiling {max:.0}"
+            );
+
+            // Force an out-of-range value just below the floor and confirm
+            // the validation error text also names that same floor.
+            let error = validate_refresh_interval(min - 1.0, provider).unwrap_err();
+            assert!(
+                error.contains(&format!("{min:.0}")),
+                "validate_refresh_interval error {error:?} should name the same {provider:?} floor {min:.0} the label shows"
+            );
+        }
+    }
+
+    #[test]
     fn render_does_not_panic() {
         let config = Config::default();
         for dark_mode in [true, false] {
@@ -695,6 +920,19 @@ mod tests {
         let config = Config {
             provider: Provider::OpenSky,
             refresh_interval_s: config::OPENSKY_DEFAULT_REFRESH_INTERVAL_S,
+            ..Config::default()
+        };
+        egui::__run_test_ui(|ui| {
+            let _ = render(ui, true, &config, 0.0, 0.0, Some(0.0));
+        });
+    }
+
+    #[test]
+    fn render_does_not_panic_with_imperial_units_selected() {
+        // Story 8.4: exercises the mile-native preset ladder and
+        // mile-displayed custom radius row.
+        let config = Config {
+            units: Units::Imperial,
             ..Config::default()
         };
         egui::__run_test_ui(|ui| {
