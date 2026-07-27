@@ -19,12 +19,15 @@ use crate::ports::{LogoLookup, LogoLookupError};
 const BASE_URL: &str = "https://pics.avs.io";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Review patch: fetches at the same resolution `ui/fids.rs` displays it at
-/// (`.max_size(egui::vec2(96.0, 96.0))`) -- the endpoint's path segments
-/// encode width/height directly (verified live: `/96/96/{code}.png` also
-/// returns a real PNG), so requesting `60x60` and displaying at `96x96`
-/// was pure avoidable upscaling/blur, not a source-imposed limitation.
-const LOGO_SIZE_PX: u32 = 96;
+/// Fetches at the same resolution `ui/fids.rs` displays it at
+/// (`.max_size(egui::vec2(200.0, 200.0))`) -- the endpoint's path segments
+/// encode width/height directly (verified live: `/200/200/{code}.png` also
+/// returns a real PNG, ~8KB), so this and the display size are kept in sync
+/// deliberately, same "fetch at display resolution" reasoning as the
+/// original 96px review patch this one supersedes (the FIDS board now
+/// fills the whole panel rather than a small card, so the logo needed to
+/// scale up with it).
+const LOGO_SIZE_PX: u32 = 200;
 
 /// Review patch: a cap on the response body before it's fully buffered into
 /// memory -- this is a free, unauthenticated third-party endpoint with no

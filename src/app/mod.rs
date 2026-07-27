@@ -294,6 +294,17 @@ pub struct AircraftStateManager {
     /// life of the process (in-memory only, no SQLite persistence, per this
     /// story's own disclosed AC #5 scope boundary).
     resolved_logos: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    /// Fetched *manufacturer* logo image bytes, keyed by the raw
+    /// `AircraftMetadata.manufacturer` string (not a normalized key -- the
+    /// normalization is `adapters::logos::manufacturer_static`'s own
+    /// implementation detail, invisible to callers of this map, same as
+    /// `resolved_logos` keying by the raw airline IATA code rather than
+    /// anything `avs_io` does internally). Populated only for aircraft with
+    /// no resolved airline (private/general-aviation traffic -- the FIDS
+    /// board's manufacturer-logo fallback case), and only ever attempted
+    /// once per manufacturer per process lifetime, same accumulate-forever
+    /// semantics as `resolved_logos`.
+    resolved_manufacturer_logos: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
     /// The ICAO hex of the aircraft currently selected in `ui/`'s Detail
     /// pane, if any (Story 7.2) -- a deliberate, narrow exception to AD-2's
     /// usual "app/ publishes, ui/ reads" direction: this is a signal *from*
@@ -334,6 +345,7 @@ impl AircraftStateManager {
             top_routes: Arc::new(Mutex::new(std::collections::HashMap::new())),
             resolved_metadata: Arc::new(Mutex::new(std::collections::HashMap::new())),
             resolved_logos: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            resolved_manufacturer_logos: Arc::new(Mutex::new(std::collections::HashMap::new())),
             selected_aircraft: Arc::new(Mutex::new(None)),
             settings_changed: Arc::new(tokio::sync::Notify::new()),
         }
@@ -420,6 +432,23 @@ impl AircraftStateManager {
     /// reasoning as `snapshot_handle()`.
     pub fn resolved_logos_handle(&self) -> Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> {
         Arc::clone(&self.resolved_logos)
+    }
+
+    /// Fetched manufacturer logo bytes, keyed by the raw manufacturer
+    /// string. Same poison-recovery reasoning as `resolved_logos()`.
+    pub fn resolved_manufacturer_logos(&self) -> std::collections::HashMap<String, Vec<u8>> {
+        self.resolved_manufacturer_logos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// A cheap `Arc::clone` of the internal `resolved_manufacturer_logos`
+    /// value, same reasoning as `resolved_logos_handle()`.
+    pub fn resolved_manufacturer_logos_handle(
+        &self,
+    ) -> Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>> {
+        Arc::clone(&self.resolved_manufacturer_logos)
     }
 
     /// Sets (or clears) the ICAO hex of the currently-selected aircraft
@@ -577,18 +606,21 @@ impl AircraftStateManager {
     /// every tick afterward rather than closing over these initial values
     /// forever (which is what made no live reload possible before this
     /// story).
-    pub fn start_polling<P, C, L, G>(
+    #[allow(clippy::too_many_arguments)] // each parameter is independently justified above (including `manufacturer_logo_lookup`, added alongside `logo_lookup` for the same graceful-degradation reasoning); a params-struct wrapper isn't warranted by this story's scope (same precedent as `ui/fids.rs::render`/`main_list::render`)
+    pub fn start_polling<P, C, L, G, M>(
         &self,
         provider: P,
         cache: Option<C>,
         route_lookup: Option<L>,
         logo_lookup: Option<G>,
+        manufacturer_logo_lookup: Option<M>,
         initial_params: LivePollParams,
     ) where
         P: AircraftProvider + Send + 'static,
         C: Cache + RouteCache + AircraftMetadataCache + Send + 'static,
         L: RouteLookup + AircraftMetadataLookup + Send + 'static,
         G: LogoLookup + Send + 'static,
+        M: LogoLookup + Send + 'static,
     {
         *self
             .live_poll_params
@@ -601,6 +633,7 @@ impl AircraftStateManager {
         let top_routes = Arc::clone(&self.top_routes);
         let resolved_metadata = Arc::clone(&self.resolved_metadata);
         let resolved_logos = Arc::clone(&self.resolved_logos);
+        let resolved_manufacturer_logos = Arc::clone(&self.resolved_manufacturer_logos);
         let selected_aircraft = Arc::clone(&self.selected_aircraft);
         let settings_changed = Arc::clone(&self.settings_changed);
         let initial_refresh_interval_s = initial_params.refresh_interval_s;
@@ -903,7 +936,11 @@ impl AircraftStateManager {
                                         .lock()
                                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                                     *top_routes_guard = resolved_routes.clone();
-                                    *resolved_metadata_guard = resolved_metadata_map;
+                                    // Cloned (not moved) -- the manufacturer
+                                    // logo resolution step below still needs
+                                    // `resolved_metadata_map` after this
+                                    // critical section closes.
+                                    *resolved_metadata_guard = resolved_metadata_map.clone();
                                 }
 
                                 // Story 8.1: resolve airline logos for any
@@ -969,6 +1006,70 @@ impl AircraftStateManager {
                                     }
                                     if !newly_fetched.is_empty() {
                                         resolved_logos
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .extend(newly_fetched);
+                                    }
+                                }
+
+                                // Manufacturer logo resolution: the FIDS
+                                // board's fallback for aircraft with no
+                                // resolved commercial airline (no route at
+                                // all, or a route whose `airline_iata` is
+                                // `None`) -- private/general-aviation
+                                // traffic. Same shape as the airline logo
+                                // block just above (accumulate-forever
+                                // cache, gated on being configured, one
+                                // lookup attempt per manufacturer per cycle,
+                                // failures logged and skipped never blocking
+                                // anything else), just keyed by the raw
+                                // manufacturer string instead of an airline
+                                // IATA code, and restricted to aircraft that
+                                // don't already have an airline to show a
+                                // logo for.
+                                if let Some(manufacturer_logo_lookup) = &manufacturer_logo_lookup {
+                                    let already_cached: std::collections::HashSet<String> =
+                                        resolved_manufacturer_logos
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .keys()
+                                            .cloned()
+                                            .collect();
+                                    let mut newly_fetched = std::collections::HashMap::new();
+                                    let mut attempted_this_cycle = std::collections::HashSet::new();
+                                    for (icao_hex, metadata) in &resolved_metadata_map {
+                                        let has_airline = resolved_routes
+                                            .get(icao_hex)
+                                            .is_some_and(|route| route.airline_iata.is_some());
+                                        if has_airline {
+                                            continue;
+                                        }
+                                        let Some(manufacturer) = metadata
+                                            .manufacturer
+                                            .as_deref()
+                                            .filter(|m| !m.is_empty())
+                                        else {
+                                            continue;
+                                        };
+                                        if already_cached.contains(manufacturer)
+                                            || !attempted_this_cycle.insert(manufacturer.to_string())
+                                        {
+                                            continue;
+                                        }
+                                        match manufacturer_logo_lookup.lookup_logo(manufacturer).await
+                                        {
+                                            Ok(bytes) => {
+                                                newly_fetched.insert(manufacturer.to_string(), bytes);
+                                            }
+                                            Err(err) => {
+                                                log::debug!(
+                                                    "Manufacturer logo lookup for {manufacturer} did not resolve: {err}"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if !newly_fetched.is_empty() {
+                                        resolved_manufacturer_logos
                                             .lock()
                                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                                             .extend(newly_fetched);
@@ -1751,6 +1852,7 @@ mod tests {
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1773,6 +1875,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -1808,6 +1911,7 @@ mod tests {
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Estimated),
         );
 
@@ -1829,6 +1933,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -1863,6 +1968,7 @@ mod tests {
             Some(cache),
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1895,6 +2001,7 @@ mod tests {
             Some(FailingCache),
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -1918,6 +2025,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -1945,6 +2053,7 @@ mod tests {
             provider,
             Some(cache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -1977,6 +2086,7 @@ mod tests {
             Some(cache),
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2006,6 +2116,7 @@ mod tests {
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2033,6 +2144,7 @@ mod tests {
             provider,
             Some(FailingCache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -2078,6 +2190,7 @@ mod tests {
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2112,6 +2225,7 @@ mod tests {
             provider,
             Some(FailingCache),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -2149,6 +2263,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -2188,6 +2303,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 1.0,
@@ -2238,6 +2354,7 @@ mod tests {
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2280,6 +2397,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 0.0,
@@ -2334,6 +2452,7 @@ mod tests {
             provider,
             Option::<NoOpCache>::None,
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 1.0,
@@ -2615,6 +2734,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2655,6 +2775,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2693,6 +2814,7 @@ mod tests {
             provider,
             Some(cache),
             Some(PanicsIfLookupCalled),
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -2741,6 +2863,7 @@ mod tests {
             provider,
             Some(cache),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -2803,6 +2926,7 @@ mod tests {
             Some(cache),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2857,6 +2981,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -2901,6 +3026,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -2995,6 +3121,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Some(logo_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3050,6 +3177,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Some(logo_lookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3095,6 +3223,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Some(AlwaysFailsLogoLookup),
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3161,6 +3290,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Some(logo_lookup),
+            Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 0.0,
                 longitude: 0.0,
@@ -3217,6 +3347,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3254,6 +3385,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             LivePollParams {
                 latitude: 0.0,
@@ -3321,6 +3453,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3364,6 +3497,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3397,6 +3531,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
@@ -3440,6 +3575,7 @@ mod tests {
             Some(RouteAwareCache::empty()),
             Some(route_lookup),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3479,6 +3615,7 @@ mod tests {
             Option::<NoOpCache>::None,
             Some(PanicsIfLookupCalled),
             Option::<NoOpLogoLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );
 
@@ -3508,6 +3645,7 @@ mod tests {
             provider,
             Some(RouteAwareCache::empty()),
             Option::<NoOpRouteLookup>::None,
+            Option::<NoOpLogoLookup>::None,
             Option::<NoOpLogoLookup>::None,
             test_params(PredictionMode::Off),
         );

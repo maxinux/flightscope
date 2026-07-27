@@ -8,6 +8,7 @@ use flightscope::adapters::location::{
     geoclue::GeoclueSource, gpsd::GpsdSource, manual::ManualSource,
 };
 use flightscope::adapters::logos::avs_io::AvsIoSource;
+use flightscope::adapters::logos::manufacturer_static::StaticManufacturerLogoSource;
 use flightscope::adapters::providers::adsb_exchange::AdsbExchangeSource;
 use flightscope::adapters::providers::opensky::OpenSkySource;
 use flightscope::adapters::route::adsbdb::AdsbdbSource;
@@ -150,6 +151,7 @@ fn resolve_and_start_polling(
                         cache,
                         Some(AdsbdbSource::new()),
                         Some(AvsIoSource::new()),
+                        Some(StaticManufacturerLogoSource::new()),
                         params,
                     );
                 }
@@ -159,6 +161,7 @@ fn resolve_and_start_polling(
                         cache,
                         Some(AdsbdbSource::new()),
                         Some(AvsIoSource::new()),
+                        Some(StaticManufacturerLogoSource::new()),
                         params,
                     );
                 }

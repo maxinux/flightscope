@@ -260,7 +260,12 @@ fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::Color32 {
 /// `dimmed_ink_color` already established -- so the fallback-not-override
 /// rule has a direct unit test, rather than only a render-smoke-test
 /// covering it.
-fn resolved_registration<'a>(
+///
+/// `pub(super)` so `ui/fids.rs` can reuse this exact fallback logic for its
+/// board entry's "Registration" field, same "widen visibility for
+/// cross-module reuse" precedent `resolved_manufacturer`/
+/// `resolved_aircraft_type`/`resolved_route_text` already established.
+pub(super) fn resolved_registration<'a>(
     aircraft: &'a NormalizedAircraft,
     metadata: Option<&'a AircraftMetadata>,
 ) -> &'a str {

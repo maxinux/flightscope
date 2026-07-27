@@ -90,6 +90,16 @@ pub struct Palette {
     pub surface_overlay: Color32,
     pub ink_primary: Color32,
     pub ink_secondary: Color32,
+    /// A real DESIGN.md token (`colors.ink-disabled`), resolved here for
+    /// both themes and covered by `dark_colors_match_design_md`/
+    /// `light_colors_match_design_md`/`palette_wires_ink_disabled_to_the_correct_dark_light_constant`
+    /// -- deliberately unused in production so far, since no widget in this
+    /// app currently has a disabled state (every Settings row is always
+    /// interactive; no button/control is ever grayed out). Kept, not
+    /// removed, so it's ready the moment a genuine disabled state exists,
+    /// rather than needing DESIGN.md's own color re-derived from scratch
+    /// then.
+    #[allow(dead_code)]
     pub ink_disabled: Color32,
     pub border_hairline: Color32,
     pub accent_amber: Color32,
@@ -168,6 +178,15 @@ mod tests {
         assert_eq!(
             Palette::for_theme(false).accent_amber,
             colors::ACCENT_AMBER_LIGHT
+        );
+    }
+
+    #[test]
+    fn palette_wires_ink_disabled_to_the_correct_dark_light_constant() {
+        assert_eq!(Palette::for_theme(true).ink_disabled, colors::INK_DISABLED);
+        assert_eq!(
+            Palette::for_theme(false).ink_disabled,
+            colors::INK_DISABLED_LIGHT
         );
     }
 

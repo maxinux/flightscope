@@ -531,6 +531,10 @@ impl eframe::App for FlightScopeApp {
                     // it doesn't need to be read as part of that paired-lock
                     // block.
                     let resolved_logos = self.manager.resolved_logos();
+                    // Same independent-lock reasoning as `resolved_logos`
+                    // just above -- manufacturer logos accumulate on their
+                    // own schedule too.
+                    let resolved_manufacturer_logos = self.manager.resolved_manufacturer_logos();
                     fids::render(
                         ui,
                         &ctx,
@@ -541,6 +545,7 @@ impl eframe::App for FlightScopeApp {
                         &top_routes,
                         &resolved_metadata,
                         &resolved_logos,
+                        &resolved_manufacturer_logos,
                         dimmed,
                         self.config.units,
                         &mut self.fids_rotation_index,

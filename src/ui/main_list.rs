@@ -279,8 +279,9 @@ pub(super) fn dimmed_ink_color(dimmed: bool, palette: &theme::Palette) -> egui::
 /// Formats an altitude in feet per the Imperial/Metric units toggle (Epic
 /// 4, FR22) -- altitude is stored internally in feet
 /// (`NormalizedAircraft.altitude_ft`), so Imperial uses it as-is and Metric
-/// converts via `domain::ft_to_m`.
-fn format_altitude(altitude_ft: f64, units: Units) -> String {
+/// converts via `domain::ft_to_m`. `pub(super)` so `ui/fids.rs` can reuse
+/// it too, same reasoning as `format_distance` just below.
+pub(super) fn format_altitude(altitude_ft: f64, units: Units) -> String {
     match units {
         Units::Imperial => format!("{altitude_ft:.0} ft"),
         Units::Metric => format!("{:.0} m", domain::ft_to_m(altitude_ft)),

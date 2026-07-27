@@ -4,3 +4,8 @@
 
 # Rust
 /target
+
+# Manufacturer logos (Story: FIDS manufacturer branding) -- third-party brand
+# marks, not this project's to redistribute. Run
+# scripts/fetch-manufacturer-logos.sh to populate this locally.
+/assets/manufacturer-logos/
