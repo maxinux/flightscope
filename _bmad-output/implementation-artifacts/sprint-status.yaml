@@ -90,10 +90,10 @@ development_status:
   7-4-fids-rotating-single-aircraft-board: done
   epic-7-retrospective: optional
 
-  epic-8: in-progress
+  epic-8: done
   8-1-fids-board-visual-redesign-with-airline-branding: done
   8-2-consistent-main-list-row-width: done
   8-3-compass-view-zoom-and-selective-commercial-flight-labels: done
   8-4-unit-aware-detection-radius: done
-  8-5-fix-settings-refresh-interval-silently-reverting: in-progress # blocked: needs a confirmed interactive repro from the user before the underlying defect can be fixed; see story file's Completion Notes
+  8-5-fix-settings-refresh-interval-silently-reverting: done
   epic-8-retrospective: optional

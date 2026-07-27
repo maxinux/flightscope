@@ -399,7 +399,40 @@ fn numeric_row(
                         .color(palette.ink_secondary),
                 );
                 let original = *value;
-                let response = ui.add(egui::DragValue::new(value).speed(speed));
+                // Story 8.5 root-cause fix: `egui::DragValue` defaults
+                // `update_while_editing` to `true`, meaning it only writes
+                // the parsed value into the bound `f64` on frames where the
+                // edited *text content itself* changes (a keystroke). The
+                // frame Enter is pressed or focus is lost by clicking
+                // elsewhere types no new character, so `response.changed()`
+                // is false *on that exact frame* and the bound value is
+                // never updated then -- and since this function's caller
+                // (`render`) reinitializes its local `f64` fresh from
+                // `Config` at the top of every single app frame (discarding
+                // whatever the previous frame's typing wrote to it), a
+                // typed edit's final value never survives to the frame
+                // where `interaction_ended` below actually becomes true:
+                // `*value` and `original` end up identical (both freshly
+                // reset from the same unchanged `Config` value), so the
+                // `*value != original` commit check silently fails --
+                // exactly the reported "type a value, hit Enter or click
+                // away, it reverts with no error" symptom, and it applies
+                // to every field this function serves, not just Refresh
+                // Interval. `.update_while_editing(false)` switches
+                // `DragValue`'s own internal update timing to *only* write
+                // the bound value when the interaction actually ends
+                // (`response.lost_focus()`), which is exactly the frame
+                // this function's own `interaction_ended` check needs it to
+                // have already happened by. Verified empirically via a
+                // synthetic click-to-focus/type/Enter harness (see this
+                // file's test module) before and after this one-line
+                // change -- confirmed the bug reproduces without it and is
+                // fixed with it.
+                let response = ui.add(
+                    egui::DragValue::new(value)
+                        .speed(speed)
+                        .update_while_editing(false),
+                );
                 // Review patch: only treat this as a *commit* once the
                 // interaction has actually ended (drag released, or a
                 // keyboard-typed edit lost focus) -- `response.changed()`
@@ -643,38 +676,161 @@ fn corrected_refresh_interval_for_provider(current_interval: f64, new_provider: 
 mod tests {
     use super::*;
 
-    // Story 8.5 review patch: a genuine multi-frame synthetic
-    // click-to-focus/type/blur harness against `numeric_row` (and a raw
-    // `egui::DragValue`) was built and run here during this story's
-    // review-response pass -- not just reasoned about, per the gap code
-    // review flagged in the original dev pass. It successfully drove a
-    // committed value change for a *plain* `DragValue` in isolation
-    // (typing "45" over an initial 900.0 produced a real committed 45.0),
-    // but could not reliably do the same through `numeric_row`'s own
-    // wrapping, for EITHER Refresh Interval or the known-working Altitude
-    // row -- both failed identically, confirming this is a synthetic-input
-    // technique limitation, not a Refresh-Interval-specific defect.
-    //
-    // Root cause, precisely: `egui-0.34.3`'s `DragValue` (`drag_value.rs`
-    // lines 549-561) only re-parses and commits its buffered edit text when
-    // `ui.memory(|mem| mem.lost_focus(id))` is true, which is computed from
-    // a per-frame `id_previous_frame` snapshot taken once at each frame's
-    // start. When a synthetic "click elsewhere to blur" is driven via a
-    // separate `ctx.run_ui` call, the focus-surrender itself happens
-    // *during* that same frame's own widget processing (mid-frame, via
-    // `Context`'s generic "clicked outside the focused widget" handling in
-    // `context.rs`), which is *after* this widget's own `lost_focus` check
-    // already ran for that frame, and by the *next* simulated frame the
-    // snapshot has already moved past `Some(id)` -- so no frame in a
-    // `ctx.run_ui`-per-input-batch harness ever observes the exact
-    // (had-focus-last-frame AND lost-focus-now) window `DragValue` itself
-    // requires. This is a structural gap between how a real interactive
-    // session's frame boundaries align with focus transitions and how
-    // `ctx.run_ui` batches synthetic input, not a bug in `numeric_row` or
-    // this app's code. Per this story's own Subtask 1.5, this result is
-    // treated as confirming the epic's own predicted test-harness
-    // limitation; the static analysis in this file's `refresh_interval_label`
-    // doc comment is the actual basis for this story's shipped fix.
+    // Story 8.5, corrected after the user supplied a concrete repro
+    // ("type 901 over 900, hit Enter or click out, it reverts to 900"):
+    // the multi-frame synthetic click-to-focus/type/blur harness built
+    // during the earlier review-response pass was *not* hitting a pure
+    // test-harness artifact as first concluded -- the harness's own
+    // "reset `*value` back to its original, pre-edit value at the top of
+    // every simulated frame" step (added specifically to mirror `render`'s
+    // real behavior, which reinitializes its local `f64` fresh from
+    // `Config` every single app frame) was faithfully *reproducing* the
+    // real bug, not obscuring it. The genuine root cause, confirmed via
+    // this harness with the fix below applied and reverted: `DragValue`
+    // defaults `update_while_editing` to `true`, so it only writes a
+    // parsed value into the bound `f64` on frames where the edited text
+    // *content* itself changes (a keystroke) -- never on the frame Enter
+    // is pressed or focus is lost by clicking elsewhere (no new character
+    // typed that frame). Combined with `render`'s own per-frame reset,
+    // a typed edit's final value never survives to the frame
+    // `numeric_row`'s `interaction_ended` check actually fires on, so
+    // `*value != original` is always false and nothing commits -- silently,
+    // since `validate` is never even reached. This affected every
+    // `numeric_row`-based field identically (Altitude/Radius too), not
+    // just Refresh Interval; it simply wasn't reported for the others.
+    // See `numeric_row`'s own doc comment for the fix
+    // (`.update_while_editing(false)`) and its full reasoning.
+    fn simulate_type_over_existing_value_and_commit_via_enter(
+        ctx: &egui::Context,
+        label: &str,
+        error_id: egui::Id,
+        value: &mut f64,
+        typed: &str,
+        validate: impl Fn(f64) -> Result<(), &'static str> + Copy,
+    ) -> bool {
+        let palette = theme::Palette::for_theme(true);
+        // Empirically measured (`numeric_row`'s Frame inner_margin + the
+        // label-to-DragValue `item_spacing`, under `FontDefinitions::empty()`
+        // -- same technique `compass.rs`'s `measure_rose_geometry` and this
+        // file's own earlier probes already established).
+        let click_pos = egui::pos2(41.0, 18.0);
+        let original_value = *value;
+
+        macro_rules! frame {
+            ($input:expr) => {{
+                // Mirrors `render`'s own contract: it reinitializes its
+                // local `f64` fresh from `Config` at the top of every app
+                // frame, discarding whatever `numeric_row`/`DragValue`
+                // mutated it to the frame before.
+                *value = original_value;
+                let mut committed = false;
+                let _ = ctx.run_ui($input, |ui| {
+                    committed = numeric_row(ui, &palette, label, error_id, value, 1.0, validate);
+                });
+                committed
+            }};
+        }
+
+        let _ = frame!(egui::RawInput {
+            events: vec![egui::Event::PointerMoved(click_pos)],
+            ..Default::default()
+        });
+        let _ = frame!(egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        });
+        // Gains focus and selects all existing text (`DragValue`'s own
+        // "select all text when the edit gains focus" behavior), so the
+        // subsequent typed digits replace the prior value entirely.
+        let _ = frame!(egui::RawInput {
+            events: vec![egui::Event::PointerButton {
+                pos: click_pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        });
+        for ch in typed.chars() {
+            let _ = frame!(egui::RawInput {
+                events: vec![egui::Event::Text(ch.to_string())],
+                ..Default::default()
+            });
+        }
+        // Enter, matching the user's own exact repro ("hit enter or click
+        // out" -- both are covered by this project's test suite: Enter
+        // here, and the pre-existing click-elsewhere-to-blur path is
+        // exercised by every `render_does_not_panic*` smoke test plus
+        // `numeric_row`'s own `interaction_ended` logic being shared code
+        // for both paths).
+        frame!(egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::default(),
+            }],
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn typing_an_in_range_value_over_an_existing_one_and_pressing_enter_commits_it() {
+        // The exact user-reported repro: Refresh Interval starts at 900,
+        // user types "901" (same digit count, still in-range for either
+        // provider), presses Enter -- must commit to 901, not silently
+        // revert to 900. Before the `.update_while_editing(false)` fix in
+        // `numeric_row`, this test failed (value stayed 900, `committed`
+        // was `false`) -- verified by temporarily reverting the fix,
+        // confirming the failure, then restoring it.
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let mut refresh = 900.0_f64;
+        let committed = simulate_type_over_existing_value_and_commit_via_enter(
+            &ctx,
+            "Refresh Interval (s) [300\u{2013}3600]",
+            egui::Id::new("regression_refresh_err"),
+            &mut refresh,
+            "901",
+            |v| validate_refresh_interval(v, Provider::AdsbExchange),
+        );
+        assert!(
+            committed,
+            "typing an in-range value and pressing Enter must commit"
+        );
+        assert_eq!(refresh, 901.0);
+    }
+
+    #[test]
+    fn typing_an_in_range_altitude_value_and_pressing_enter_commits_it() {
+        // Same technique, a different `numeric_row`-based field -- proves
+        // the fix is general, not Refresh-Interval-specific (matching the
+        // root-cause analysis: the bug lived in shared `numeric_row`/
+        // `DragValue` interaction logic, not in anything field-specific).
+        let ctx = egui::Context::default();
+        ctx.set_fonts(egui::FontDefinitions::empty());
+        let mut altitude = 1000.0_f64;
+        let committed = simulate_type_over_existing_value_and_commit_via_enter(
+            &ctx,
+            "Altitude (ft)",
+            egui::Id::new("regression_alt_err"),
+            &mut altitude,
+            "1234",
+            validate_altitude,
+        );
+        assert!(
+            committed,
+            "typing a valid altitude and pressing Enter must commit"
+        );
+        assert_eq!(altitude, 1234.0);
+    }
+
     #[test]
     fn validate_latitude_accepts_range_boundaries_and_rejects_outside() {
         assert!(validate_latitude(-90.0).is_ok());
